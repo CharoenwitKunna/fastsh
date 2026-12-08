@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter};
 use futures::future::LocalBoxFuture;
@@ -18,8 +18,8 @@ use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::output;
 use crate::runner_win;
 use crate::shell::{
-    arg_strings, dispatch_subcommand, format_path_display, read_text_inputs, stdin_is_connected,
-    ExecCtx, ExecStats, PathAccess,
+    arg_strings, dispatch_subcommand, format_path_display, lookup_env_ci, read_text_inputs,
+    stdin_is_connected, utc_ymdhms_from_secs, ExecCtx, ExecStats, PathAccess,
 };
 use crate::workspace_cache;
 
@@ -2272,6 +2272,375 @@ pub(crate) fn run_env_sync(
         pipe_bytes(stdout, stderr, out.as_bytes(), b"");
         0
     }
+}
+
+// ============================================================================
+// Zero-spawn POSIX helpers: `date`, `hostname`, `whoami`, `printenv`, `time`
+// ============================================================================
+
+#[derive(Clone, Copy)]
+pub enum SysUtilKind {
+    Date,
+    Hostname,
+    Whoami,
+}
+
+pub struct SysUtilCommand {
+    pub(crate) ctx: ExecCtx,
+    pub kind: SysUtilKind,
+}
+
+impl ShellCommand for SysUtilCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let args = arg_strings(&context.args);
+        let env_map = context.state.env_vars().clone();
+        let mut stdout = context.stdout;
+        let mut stderr = context.stderr;
+        let (code, out, err) = match self.kind {
+            SysUtilKind::Date => run_date_sync(&args),
+            SysUtilKind::Hostname => run_hostname_sync(&args, &env_map),
+            SysUtilKind::Whoami => run_whoami_sync(&args, &env_map),
+        };
+        pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
+        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+    }
+}
+
+fn format_date_pattern(fmt: &str, secs: i64) -> String {
+    let (y, m, d, hour, min, sec) = utc_ymdhms_from_secs(secs);
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let mut chars = fmt.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('%') => out.push('%'),
+            Some('Y') => out.push_str(&format!("{y:04}")),
+            Some('m') => out.push_str(&format!("{m:02}")),
+            Some('d') => out.push_str(&format!("{d:02}")),
+            Some('H') => out.push_str(&format!("{hour:02}")),
+            Some('M') => out.push_str(&format!("{min:02}")),
+            Some('S') => out.push_str(&format!("{sec:02}")),
+            Some('s') => out.push_str(&secs.to_string()),
+            Some('F') => out.push_str(&format!("{y:04}-{m:02}-{d:02}")),
+            Some('T') => out.push_str(&format!("{hour:02}:{min:02}:{sec:02}")),
+            Some('Z') => out.push_str("UTC"),
+            Some('z') => out.push_str("+0000"),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
+}
+
+pub(crate) fn run_date_sync(args: &[String]) -> (i32, String, String) {
+    #[derive(Clone, Copy)]
+    enum DateFmt {
+        Rfc3339,
+        IsoDate,
+        IsoSeconds,
+    }
+    let mut mode = DateFmt::Rfc3339;
+    let mut custom_fmt: Option<String> = None;
+    for a in args {
+        if a == "-h" || a == "--help" {
+            return (
+                0,
+                "usage: date [-u|--utc] [-I|--iso-8601|-Iseconds] [+FORMAT]\n".to_string(),
+                String::new(),
+            );
+        } else if a == "-u" || a == "--utc" || a == "--universal" {
+            // Output is always UTC.
+        } else if a == "-I" || a == "--iso-8601" {
+            mode = DateFmt::IsoDate;
+            custom_fmt = None;
+        } else if a == "-Iseconds" || a == "--iso-8601=seconds" {
+            mode = DateFmt::IsoSeconds;
+            custom_fmt = None;
+        } else if let Some(f) = a.strip_prefix('+') {
+            custom_fmt = Some(f.to_string());
+        } else if a.starts_with('-') && a.len() > 1 && !a.starts_with("--") {
+            for ch in a[1..].chars() {
+                match ch {
+                    'u' => {}
+                    'I' => {
+                        mode = DateFmt::IsoDate;
+                        custom_fmt = None;
+                    }
+                    _ => return (1, String::new(), format!("date: unsupported flag '-{ch}'\n")),
+                }
+            }
+        } else if a.starts_with('-') {
+            return (1, String::new(), format!("date: unsupported flag '{a}'\n"));
+        } else {
+            return (1, String::new(), format!("date: unsupported operand '{a}'\n"));
+        }
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+    let body = match custom_fmt {
+        Some(ref f) => format_date_pattern(f, secs),
+        None => {
+            let (y, m, d, hour, min, sec) = utc_ymdhms_from_secs(secs);
+            match mode {
+                DateFmt::IsoDate => format!("{y:04}-{m:02}-{d:02}"),
+                DateFmt::Rfc3339 | DateFmt::IsoSeconds => {
+                    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+                }
+            }
+        }
+    };
+    (0, format!("{body}\n"), String::new())
+}
+
+fn env_or_proc(env: &HashMap<std::ffi::OsString, std::ffi::OsString>, key: &str) -> String {
+    lookup_env_ci(env, key)
+        .map(|v| v.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var(key).ok().filter(|s| !s.is_empty()))
+        .unwrap_or_default()
+}
+
+pub(crate) fn run_hostname_sync(
+    args: &[String],
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+) -> (i32, String, String) {
+    for a in args {
+        match a.as_str() {
+            "-h" | "--help" => {
+                return (
+                    0,
+                    "usage: hostname [-s|--short|-f|--fqdn]\n".to_string(),
+                    String::new(),
+                );
+            }
+            "-s" | "--short" | "-f" | "--fqdn" | "-F" => {}
+            s if s.starts_with('-') => {
+                return (1, String::new(), format!("hostname: unsupported flag '{s}'\n"));
+            }
+            other => {
+                return (
+                    1,
+                    String::new(),
+                    format!("hostname: unsupported operand '{other}'\n"),
+                );
+            }
+        }
+    }
+    let name = env_or_proc(env, "COMPUTERNAME");
+    let out = if name.is_empty() {
+        "unknown".to_string()
+    } else {
+        name
+    };
+    (0, format!("{out}\n"), String::new())
+}
+
+pub(crate) fn run_whoami_sync(
+    args: &[String],
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+) -> (i32, String, String) {
+    if let Some(a) = args.first() {
+        match a.as_str() {
+            "-h" | "--help" => {
+                return (0, "usage: whoami\n".to_string(), String::new());
+            }
+            s if s.starts_with('-') => {
+                return (1, String::new(), format!("whoami: unsupported flag '{s}'\n"));
+            }
+            other => {
+                return (
+                    1,
+                    String::new(),
+                    format!("whoami: unsupported operand '{other}'\n"),
+                );
+            }
+        }
+    }
+    let user = env_or_proc(env, "USERNAME");
+    let domain = env_or_proc(env, "USERDOMAIN");
+    let out = if user.is_empty() {
+        "unknown\n".to_string()
+    } else if domain.is_empty() {
+        format!("{user}\n")
+    } else {
+        format!("{domain}\\{user}\n")
+    };
+    (0, out, String::new())
+}
+
+pub struct PrintenvCommand {
+    pub(crate) ctx: ExecCtx,
+}
+
+impl ShellCommand for PrintenvCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let args = arg_strings(&context.args);
+        let env_map = context.state.env_vars().clone();
+        let mut stdout = context.stdout;
+        let mut stderr = context.stderr;
+        let code = run_printenv_sync(&args, &env_map, &mut stdout, &mut stderr);
+        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+    }
+}
+
+const PRINTENV_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("null", Some('0'), Some("null")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
+
+pub(crate) fn run_printenv_sync(
+    args: &[String],
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+    stdout: &mut ShellPipeWriter,
+    stderr: &mut ShellPipeWriter,
+) -> i32 {
+    let parsed = match PosixArgParser::parse("printenv", PRINTENV_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            pipe_bytes(stdout, stderr, b"", format!("{e}\n").as_bytes());
+            return 2;
+        }
+    };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "printenv",
+            "[OPTION]... [VARIABLE]...",
+            "Print the values of the specified environment VARIABLE(s), or all variables.",
+            PRINTENV_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
+    let sep = if parsed.has("null") { '\0' } else { '\n' };
+    let names = parsed.into_positionals();
+    if names.is_empty() {
+        let mut pairs: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut out = String::new();
+        for (k, v) in pairs {
+            out.push_str(&format!("{k}={v}{sep}"));
+        }
+        pipe_bytes(stdout, stderr, out.as_bytes(), b"");
+        0
+    } else {
+        let mut code = 0;
+        let mut out = String::new();
+        for name in &names {
+            match lookup_env_ci(env, name) {
+                Some(v) => out.push_str(&format!("{}{sep}", v.to_string_lossy())),
+                None => code = 1,
+            }
+        }
+        pipe_bytes(stdout, stderr, out.as_bytes(), b"");
+        code
+    }
+}
+
+pub struct TimeCommand {
+    pub(crate) ctx: ExecCtx,
+}
+
+impl ShellCommand for TimeCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let env_map = context.state.env_vars().clone();
+            let stdin_opt = if stdin_is_connected(&context.stdin) {
+                Some(context.stdin)
+            } else {
+                None
+            };
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                run_time_sync(&args, &cwd, &env_map, &ctx, stdin_opt, &mut stdout, &mut stderr)
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
+const TIME_SPECS: &[FlagSpec] = &[
+    FlagSpec::flag("posix", Some('p'), Some("portability")),
+    FlagSpec::flag("help", Some('h'), Some("help")),
+];
+
+pub(crate) fn run_time_sync(
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+    stdout: &mut ShellPipeWriter,
+    stderr: &mut ShellPipeWriter,
+) -> i32 {
+    let parsed = match PosixArgParser::parse(
+        "time",
+        TIME_SPECS,
+        args,
+        ParseOptions {
+            stop_at_first_positional: true,
+            ..Default::default()
+        },
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            pipe_bytes(stdout, stderr, b"", format!("{e}\n").as_bytes());
+            return 2;
+        }
+    };
+    if parsed.has("help") {
+        let usage = PosixArgParser::format_usage(
+            "time",
+            "[-p] [--] COMMAND [ARG]...",
+            "Time a command and report elapsed wall-clock time on stderr.",
+            TIME_SPECS,
+        );
+        pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
+        return 0;
+    }
+    let posix = parsed.has("posix");
+    let rest = parsed.into_positionals();
+    if rest.is_empty() {
+        pipe_bytes(stdout, stderr, b"", b"time: missing command\n");
+        return 2;
+    }
+    let start = Instant::now();
+    let (code, o, e, used_ext) = dispatch_subcommand(&rest[0], &rest[1..], cwd, env, ctx, stdin);
+    let elapsed = start.elapsed();
+    if used_ext {
+        ctx.stats.used_external.store(true, Ordering::Relaxed);
+    }
+    let timing = if posix {
+        format!("real {:.3}\nuser 0.000\nsys 0.000\n", elapsed.as_secs_f64())
+    } else {
+        format!("real\t{}ms\nuser\t0ms\nsys\t0ms\n", elapsed.as_millis())
+    };
+    let mut full_err = e;
+    full_err.push_str(&timing);
+    pipe_bytes(stdout, stderr, o.as_bytes(), full_err.as_bytes());
+    code
 }
 
 pub struct FoldCommand {
@@ -5543,5 +5912,146 @@ mod tests {
         let clamped_p = format_printf("%.*f", &["999999999".into(), "1.5".into()]);
         assert!(clamped_p.len() <= MAX_FMT_WIDTH + 16);
         assert!(clamped_p.starts_with("1.500"));
+    }
+
+    #[tokio::test]
+    async fn date_hostname_whoami_printenv_time_zero_spawn_and_edge_cases() {
+        // 1. date: UTC RFC3339, -I / -Iseconds, single-pass %%Y escape, --help, errors
+        let r = crate::shell::run_command("date -u", None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert!(r.used_builtin && !r.used_external);
+        let d_s = r.stdout.trim();
+        assert_eq!(d_s.len(), 20, "{d_s}");
+        assert!(d_s.ends_with('Z') && &d_s[10..11] == "T", "{d_s}");
+
+        let r_iso = crate::shell::run_command("date -I", None, None).await.unwrap();
+        assert_eq!(r_iso.exit_code, 0);
+        let iso_s = r_iso.stdout.trim();
+        assert_eq!(iso_s.len(), 10, "{iso_s}");
+        assert_eq!(&iso_s[4..5], "-");
+
+        let r_isec = crate::shell::run_command("date -Iseconds", None, None).await.unwrap();
+        assert_eq!(r_isec.exit_code, 0);
+        assert!(r_isec.stdout.trim().ends_with('Z'), "{}", r_isec.stdout);
+
+        let r_esc = crate::shell::run_command("date +%%Y-%Y-%Z", None, None).await.unwrap();
+        assert_eq!(r_esc.exit_code, 0, "{}", r_esc.stderr);
+        assert!(
+            r_esc.stdout.starts_with("%Y-20") && r_esc.stdout.trim_end().ends_with("-UTC"),
+            "single-pass %%Y failed: {}",
+            r_esc.stdout
+        );
+
+        let r_bad_date = crate::shell::run_command("date --bogus", None, None).await.unwrap();
+        assert_ne!(r_bad_date.exit_code, 0);
+
+        // 2. hostname & whoami: zero-spawn, honest flag rejection, env override
+        let r_host = crate::shell::run_command("hostname", None, None).await.unwrap();
+        assert_eq!(r_host.exit_code, 0, "{}", r_host.stderr);
+        assert!(r_host.used_builtin && !r_host.used_external);
+        assert!(!r_host.stdout.trim().is_empty());
+
+        let r_host_ip = crate::shell::run_command("hostname -I", None, None).await.unwrap();
+        assert_ne!(r_host_ip.exit_code, 0, "hostname -I must not lie with hostname");
+
+        let r_host_env = crate::shell::run_command("COMPUTERNAME=custombox hostname -s", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_host_env.exit_code, 0);
+        assert_eq!(r_host_env.stdout.trim(), "custombox");
+
+        let r_who = crate::shell::run_command("whoami", None, None).await.unwrap();
+        assert_eq!(r_who.exit_code, 0, "{}", r_who.stderr);
+        assert!(r_who.used_builtin && !r_who.used_external);
+        assert!(!r_who.stdout.trim().is_empty());
+
+        let r_who_env = crate::shell::run_command("USERDOMAIN=DEV USERNAME=alice whoami", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_who_env.exit_code, 0);
+        assert_eq!(r_who_env.stdout.trim(), r"DEV\alice");
+
+        // 3. printenv: direct env, missing var exit 1, multi-var, env -i isolation, -0
+        let r_pe = crate::shell::run_command("printenv PATH", None, None).await.unwrap();
+        assert_eq!(r_pe.exit_code, 0, "{}", r_pe.stderr);
+        assert!(r_pe.used_builtin && !r_pe.used_external);
+        assert!(!r_pe.stdout.trim().is_empty());
+
+        let r_pe_miss = crate::shell::run_command("printenv FASTSH_MISSING_VAR_XYZ", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_pe_miss.exit_code, 1);
+
+        let r_pe_clean = crate::shell::run_command("env -i printenv", None, None).await.unwrap();
+        assert_eq!(r_pe_clean.exit_code, 0, "{}", r_pe_clean.stderr);
+        assert!(
+            r_pe_clean.stdout.is_empty(),
+            "env -i printenv must not leak host env: {}",
+            r_pe_clean.stdout
+        );
+
+        let r_pe_clean_path = crate::shell::run_command("env -i printenv PATH", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_pe_clean_path.exit_code, 1);
+
+        let r_pe_null = crate::shell::run_command("env -i A=1 B=2 printenv -0 A B", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_pe_null.exit_code, 0, "{}", r_pe_null.stderr);
+        assert_eq!(r_pe_null.stdout, "1\x002\x00");
+
+        // 4. time: zero-spawn builtin, -p, stdin forwarding, missing cmd, external attribution
+        let r_time = crate::shell::run_command("time echo hi", None, None).await.unwrap();
+        assert_eq!(r_time.exit_code, 0, "{}", r_time.stderr);
+        assert!(r_time.used_builtin && !r_time.used_external);
+        assert_eq!(r_time.stdout, "hi\n");
+        assert!(r_time.stderr.contains("real\t"), "{}", r_time.stderr);
+
+        let r_time_p = crate::shell::run_command("time -p echo hi", None, None).await.unwrap();
+        assert_eq!(r_time_p.exit_code, 0, "{}", r_time_p.stderr);
+        assert!(r_time_p.stderr.contains("real "), "{}", r_time_p.stderr);
+
+        let r_time_pipe = crate::shell::run_command("echo timed_stdin | time cat", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_time_pipe.exit_code, 0, "{}", r_time_pipe.stderr);
+        assert_eq!(r_time_pipe.stdout, "timed_stdin\n");
+        assert!(r_time_pipe.stderr.contains("real\t"), "{}", r_time_pipe.stderr);
+
+        let r_time_missing = crate::shell::run_command("time", None, None).await.unwrap();
+        assert_eq!(r_time_missing.exit_code, 2);
+
+        let r_time_ext = crate::shell::run_command("time cmd /c echo ext_ok", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_time_ext.exit_code, 0, "{}", r_time_ext.stderr);
+        assert!(r_time_ext.used_external, "external cmd under time must set used_external");
+        assert_eq!(r_time_ext.stdout.trim(), "ext_ok");
+
+        // 5. --help works on all five new built-ins
+        for help_cmd in [
+            "date --help",
+            "hostname --help",
+            "whoami --help",
+            "printenv --help",
+            "time --help",
+        ] {
+            let r = crate::shell::run_command(help_cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "cmd={help_cmd} stderr={}", r.stderr);
+            assert!(r.stdout.starts_with("usage: "), "cmd={help_cmd} out={}", r.stdout);
+        }
+
+        // 6. Verify jq postfix slicing/indexing from PR #22 already works on main's Pratt parser
+        let r_jq1 = crate::shell::run_command(r#"echo '{"a":1,"b":2,"c":3}' | jq -c to_entries[0]"#, None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_jq1.exit_code, 0, "{}", r_jq1.stderr);
+        assert!(r_jq1.stdout.contains(r#""key":"a""#), "{}", r_jq1.stdout);
+        let r_jq2 = crate::shell::run_command(r#"echo '{"a":1,"b":2,"c":3}' | jq -c keys_unsorted[0:2][]"#, None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_jq2.exit_code, 0, "{}", r_jq2.stderr);
+        assert!(r_jq2.stdout.contains("\"a\"") && r_jq2.stdout.contains("\"b\""), "{}", r_jq2.stdout);
     }
 }

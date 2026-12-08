@@ -20,11 +20,13 @@ use crate::builtins_code::{
     run_jq_sync, run_outline_sync, run_slice_sync, JqCommand, OutlineCommand, SliceCommand,
 };
 use crate::builtins_text::{
-    run_awk_sync, run_compact_sync, run_cut_sync, run_du_sync, run_env_sync, run_fold_sync,
-    run_nl_sync, run_path_util_sync, run_printf_sync, run_stat_sync, run_tee_sync,
-    run_touch_sync, run_tr_sync, run_which_sync, run_xargs_sync, AwkCommand, CompactCommand,
-    CutCommand, DuCommand, EnvCommand, FoldCommand, NlCommand, PathUtilCommand, PathUtilKind,
-    PrintfCommand, StatCommand, TeeCommand, TouchCommand, TrCommand, WhichCommand, XargsCommand,
+    run_awk_sync, run_compact_sync, run_cut_sync, run_date_sync, run_du_sync, run_env_sync,
+    run_fold_sync, run_hostname_sync, run_nl_sync, run_path_util_sync, run_printenv_sync,
+    run_printf_sync, run_stat_sync, run_tee_sync, run_time_sync, run_touch_sync, run_tr_sync,
+    run_which_sync, run_whoami_sync, run_xargs_sync, AwkCommand, CompactCommand, CutCommand,
+    DuCommand, EnvCommand, FoldCommand, NlCommand, PathUtilCommand, PathUtilKind, PrintenvCommand,
+    PrintfCommand, StatCommand, SysUtilCommand, SysUtilKind, TeeCommand, TimeCommand,
+    TouchCommand, TrCommand, WhichCommand, XargsCommand,
 };
 use crate::encoding::{run_iconv_sync, IconvCommand};
 use crate::runner_win;
@@ -84,6 +86,7 @@ struct BuiltinSpec {
     direct_tier: DirectTier,
     case_sensitive_deno: bool,
     control_flow: bool,
+    needs_process_env: bool,
 }
 
 impl BuiltinSpec {
@@ -100,6 +103,7 @@ impl BuiltinSpec {
             direct_tier: DirectTier::None,
             case_sensitive_deno,
             control_flow,
+            needs_process_env: false,
         }
     }
 
@@ -118,7 +122,13 @@ impl BuiltinSpec {
             direct_tier,
             case_sensitive_deno,
             control_flow,
+            needs_process_env: false,
         }
+    }
+
+    const fn with_env(mut self) -> Self {
+        self.needs_process_env = true;
+        self
     }
 }
 
@@ -611,6 +621,50 @@ fn d_env(
     })
 }
 
+fn d_sys_util(
+    name: &str,
+    args: &[String],
+    _cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    _ctx: &ExecCtx,
+    _stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    match name {
+        "date" => run_date_sync(args),
+        "hostname" => run_hostname_sync(args, env),
+        _ => run_whoami_sync(args, env),
+    }
+}
+
+fn d_printenv(
+    _n: &str,
+    args: &[String],
+    _cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    _ctx: &ExecCtx,
+    _stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    run_with_captured_pipes(None, |_st, out, err| run_printenv_sync(args, env, out, err))
+}
+
+fn d_time(
+    _n: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    run_with_captured_pipes(stdin, |st, out, err| {
+        let s_opt = if stdin_is_connected(&st) {
+            Some(st)
+        } else {
+            None
+        };
+        run_time_sync(args, cwd, env, ctx, s_opt, out, err)
+    })
+}
+
 fn d_fetch(
     _n: &str,
     args: &[String],
@@ -705,6 +759,11 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("printf", Some(|c, _, _| Some(Rc::new(PrintfCommand { stats: c.stats.clone() }))), d_printf, DirectTier::Fast, false, false),
     BuiltinSpec::full("which", Some(|c, _, _| Some(Rc::new(WhichCommand { stats: c.stats.clone() }))), d_which, DirectTier::None, false, false),
     BuiltinSpec::full("env", Some(|c, _, _| Some(Rc::new(EnvCommand { ctx: c.clone() }))), d_env, DirectTier::None, false, false),
+    BuiltinSpec::full("date", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Date }))), d_sys_util, DirectTier::Instant, false, false),
+    BuiltinSpec::full("hostname", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Hostname }))), d_sys_util, DirectTier::Instant, false, false).with_env(),
+    BuiltinSpec::full("whoami", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Whoami }))), d_sys_util, DirectTier::Instant, false, false).with_env(),
+    BuiltinSpec::full("printenv", Some(|c, _, _| Some(Rc::new(PrintenvCommand { ctx: c.clone() }))), d_printenv, DirectTier::Instant, false, false).with_env(),
+    BuiltinSpec::full("time", Some(|c, _, _| Some(Rc::new(TimeCommand { ctx: c.clone() }))), d_time, DirectTier::Fast, false, false).with_env(),
     BuiltinSpec::full("fold", Some(|c, _, _| Some(Rc::new(FoldCommand { ctx: c.clone() }))), d_fold, DirectTier::Fast, false, false),
     BuiltinSpec::full("compact", Some(|c, _, _| Some(Rc::new(CompactCommand { ctx: c.clone() }))), d_compact, DirectTier::Fast, false, false),
     BuiltinSpec::full("awk", Some(|c, _, _| Some(Rc::new(AwkCommand { ctx: c.clone() }))), d_awk, DirectTier::Fast, false, false),
@@ -803,7 +862,7 @@ fn parse_no_builtin_opt_out(raw: &str, name: &str) -> bool {
         .any(|part| part.trim().eq_ignore_ascii_case(name))
 }
 
-fn lookup_env_ci<'a>(env: &'a HashMap<OsString, OsString>, key: &str) -> Option<&'a OsString> {
+pub(crate) fn lookup_env_ci<'a>(env: &'a HashMap<OsString, OsString>, key: &str) -> Option<&'a OsString> {
     env.iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
         .map(|(_, v)| v)
@@ -1643,14 +1702,19 @@ async fn try_direct_builtin(
         abort_event: None,
         allowed_read_files: Arc::clone(allowed_read_files),
     };
+    let direct_env = if spec.needs_process_env {
+        runner_win::cached_process_env()
+    } else {
+        HashMap::new()
+    };
     let (exit_code, stdout, stderr, used_external) = if spec.direct_tier == DirectTier::Instant {
-        dispatch_subcommand(&lower, &args, cwd, &HashMap::new(), &ctx, None)
+        dispatch_subcommand(&lower, &args, cwd, &direct_env, &ctx, None)
     } else {
         let cwd_owned = cwd.to_path_buf();
         let lower_owned = lower.clone();
         let ctx_owned = ctx.clone();
         tokio::task::spawn_blocking(move || {
-            dispatch_subcommand(&lower_owned, &args, &cwd_owned, &HashMap::new(), &ctx_owned, None)
+            dispatch_subcommand(&lower_owned, &args, &cwd_owned, &direct_env, &ctx_owned, None)
         })
         .await
         .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?

@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
 pub use batch::run_batch_with_opts;
-pub(crate) use exec::dispatch_subcommand;
+pub(crate) use exec::{dispatch_subcommand, lookup_env_ci};
 pub use exec::{is_builtin_name, run_command, run_command_with_root, run_command_with_root_cancel};
 pub(crate) use fence::{check_path_within_root_access, ExecCtx, PathAccess};
 #[allow(unused_imports)]
@@ -23,7 +23,7 @@ pub use fence::{
     resolve_root_dir,
 };
 pub(crate) use fs_ops::{
-    arg_strings, format_path_display, read_text_inputs, stdin_is_connected,
+    arg_strings, format_path_display, read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
 };
 pub use preprocess::preprocess_command;
 

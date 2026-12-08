@@ -420,12 +420,13 @@ fn format_human_size(bytes: u64) -> String {
     }
 }
 
-fn format_system_time(st: SystemTime) -> String {
-    let secs = st.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+/// Decompose UTC epoch seconds into `(year, month, day, hour, minute, second)`.
+pub(crate) fn utc_ymdhms_from_secs(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let hour = rem / 3600;
     let min = (rem % 3600) / 60;
+    let sec = rem % 60;
 
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -437,6 +438,12 @@ fn format_system_time(st: SystemTime) -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = mp + if mp < 10 { 3 } else { -9 };
     let y = y + if m <= 2 { 1 } else { 0 };
+    (y, m, d, hour, min, sec)
+}
+
+fn format_system_time(st: SystemTime) -> String {
+    let secs = st.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let (y, m, d, hour, min, _) = utc_ymdhms_from_secs(secs);
     format!("{y:04}-{m:02}-{d:02} {hour:02}:{min:02}")
 }
 
