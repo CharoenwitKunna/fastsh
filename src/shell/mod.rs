@@ -3325,4 +3325,160 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn param_expansion_and_quoted_whitespace_match_bash_semantics() {
+        let base = std::env::temp_dir().join(format!("fastsh_param_ws_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // 1. Core `${...}` forms from issue #32
+        let r_basic = run_command("x=1; echo ${x}", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_basic.exit_code, 0);
+        assert_eq!(r_basic.stdout.trim(), "1");
+        assert!(!r_basic.used_external);
+
+        let r_def = run_command("echo ${UNSET_VAR:-fallback}", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_def.exit_code, 0);
+        assert_eq!(r_def.stdout.trim(), "fallback");
+
+        let r_len = run_command("x=abc; echo ${#x}", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_len.exit_code, 0);
+        assert_eq!(r_len.stdout.trim(), "3");
+
+        let r_suf = run_command("x=a.txt; echo ${x%.txt}", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_suf.exit_code, 0);
+        assert_eq!(r_suf.stdout.trim(), "a");
+
+        // 2. Prefix/suffix shortest vs longest, assign default (`:=`), alternate (`:+`), error (`:?`), nested & arith
+        let r_ops = run_command(
+            "p=a/b/c.tar.gz; echo \"${p#*/}|${p##*/}|${p%.*}|${p%%.*}|${UNSET:=hi}|${UNSET}|${UNSET:+yes}\"",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_ops.exit_code, 0, "stderr: {}", r_ops.stderr);
+        assert_eq!(r_ops.stdout.trim(), "b/c.tar.gz|c.tar.gz|a/b/c.tar|a/b/c|hi|hi|yes");
+
+        let r_nested = run_command(
+            "echo \"${A:-${B:-nested  ok}}:$(( ${C:-2} + 3 ))\"",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_nested.exit_code, 0, "stderr: {}", r_nested.stderr);
+        assert_eq!(r_nested.stdout.trim(), "nested  ok:5");
+
+        let r_cmd_def = run_command(
+            "echo \"[${UNSET:-$(printf 'a  b')}]\" ${UNSET:-$(printf 'a  b')}",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_cmd_def.exit_code, 0, "stderr: {}", r_cmd_def.stderr);
+        assert_eq!(r_cmd_def.stdout.trim(), "[a  b] a b");
+
+        let r_utf8_len = run_command("u=\"a日本語\"; echo ${#u}", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_utf8_len.exit_code, 0);
+        assert_eq!(r_utf8_len.stdout.trim(), "4");
+
+        let r_export = run_command(
+            "x=\"one  two\"; export EX=\"$x  three\" && printenv EX",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_export.exit_code, 0, "stderr: {}", r_export.stderr);
+        assert_eq!(r_export.stdout.trim(), "one  two  three");
+
+        let r_err = run_command("echo ${MISSING:?boom}", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_ne!(r_err.exit_code, 0);
+        assert!(r_err.stderr.contains("boom"), "stderr: {}", r_err.stderr);
+
+        // 3. Single quotes and backslash escapes stay literal; invalid/unsupported `${...}` fails loudly
+        let r_lit = run_command("x=1; echo '${x}' \"\\${x}\"", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_lit.exit_code, 0);
+        assert_eq!(r_lit.stdout.trim(), "${x} ${x}");
+
+        for bad_cmd in [
+            "echo ${}",
+            "echo ${unclosed",
+            "echo ${!indirect}",
+            "echo ${arr[0]}",
+            "echo ${x/a/b}",
+        ] {
+            let err = run_command(bad_cmd, Some(&cwd), None).await.unwrap_err();
+            assert!(
+                err.to_string().contains("shell parse error"),
+                "expected shell parse error for `{bad_cmd}`, got: {err}"
+            );
+        }
+
+        // 4. Quoted `$var` and `$(...)` keep repeated spaces/tabs; unquoted `$var` still word-splits
+        let r_qs = run_command("x=\"a  b\"; echo \"[$x]\" ${x}", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_qs.exit_code, 0);
+        assert_eq!(r_qs.stdout.trim(), "[a  b] a b");
+
+        let r_assign_cmd = run_command(
+            "x=$(printf '  a   b\\n\\n'); y=\"$x  c\"; echo \"[$x]|[$y]\"",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_assign_cmd.exit_code, 0, "stderr: {}", r_assign_cmd.stderr);
+        assert_eq!(r_assign_cmd.stdout.trim(), "[  a   b]|[  a   b  c]");
+
+        let r_sub_nested = run_command(
+            "x=\"p  q\"; echo \"$(echo \"[$x]\")\"",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_sub_nested.exit_code, 0);
+        assert_eq!(r_sub_nested.stdout.trim(), "[p  q]");
+
+        // 5. Quoted variable redirection target keeps spaces cleanly outside `--root`, and is blocked inside `--root`
+        let r_redir = run_command(
+            "f=\"out  file.txt\"; echo \"hello  world\" > \"$f\" && cat \"$f\"",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_redir.exit_code, 0, "stderr: {}", r_redir.stderr);
+        assert_eq!(r_redir.stdout.trim(), "hello  world");
+        assert!(base.join("out  file.txt").is_file());
+
+        let r_root_redir = run_command_with_root(
+            "f=\"blocked.txt\"; echo hi > \"$f\"",
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_root_redir.exit_code, 1);
+        assert!(r_root_redir.stderr.contains("blocked by --root"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

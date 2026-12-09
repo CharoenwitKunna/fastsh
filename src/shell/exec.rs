@@ -7,10 +7,13 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use deno_task_shell::parser::{self, SequentialList};
+use deno_task_shell::parser::{
+    self, IoFile, RedirectFd, RedirectOp, RedirectOpInput, RedirectOpOutput, SequentialList,
+    WordPart,
+};
 use deno_task_shell::{
     execute_with_pipes, pipe, EnvChange, ExecuteResult, KillSignal, ShellCommand,
-    ShellCommandContext, ShellPipeReader, ShellPipeWriter, ShellState, SignalKind,
+    ShellCommandContext, ShellOptions, ShellPipeReader, ShellPipeWriter, ShellState, SignalKind,
 };
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
@@ -34,8 +37,8 @@ use crate::web;
 use crate::workspace_cache;
 
 use super::fence::{
-    blocked_root_err, canonicalize_clean, check_path_within_root_access, resolve_cwd, ExecCtx,
-    PathAccess,
+    blocked_root_err, canonicalize_clean, check_path_within_root_access, normalize_windows_path,
+    resolve_arg_path, resolve_cwd, ExecCtx, PathAccess,
 };
 use super::fs_ops::{
     arg_strings, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync, run_mkdir_sync,
@@ -44,9 +47,12 @@ use super::fs_ops::{
     LsCommand, PipeReadAdapter, TailCommand, WcCommand,
 };
 use super::preprocess::{
-    collect_ast_commands, eval_arith_expr, literal_simple_command, preprocess_arithmetic,
-    preprocess_command, rewrite_dynamic_commands, uppercase_var_names, AstWalkInfo, FetchPipeSpec,
-    ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL,
+    collect_ast_commands, decode_hex, eval_arith_expr, is_param_subst_list, literal_simple_command,
+    param_glob_strip, parse_param_spec, preprocess_arithmetic, preprocess_command,
+    preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words,
+    rewrite_shell_words_into, uppercase_var_names, AstWalkInfo, FetchPipeSpec, ParamOp,
+    RewriteEntry, RewriteTable, ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL, PARAM_EXEC_INTERNAL,
+    WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
 };
 use super::search::{
     run_fd_sync, run_find_sync, run_search_sync, FdCommand, FindCommand, SearchCommand,
@@ -1214,10 +1220,929 @@ impl ShellCommand for ArithCommand {
     }
 }
 
+fn canon_var_name(name: &str) -> OsString {
+    if cfg!(windows) {
+        OsString::from(name.to_ascii_uppercase())
+    } else {
+        OsString::from(name)
+    }
+}
+
+fn trim_trailing_cmd_newlines(mut data: Vec<u8>) -> Vec<u8> {
+    while data.last() == Some(&b'\n') {
+        data.pop();
+        if data.last() == Some(&b'\r') {
+            data.pop();
+        }
+    }
+    data
+}
+
+fn bytes_to_os_string(data: Vec<u8>) -> OsString {
+    match String::from_utf8(data) {
+        Ok(s) => OsString::from(s),
+        Err(e) => OsString::from(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    }
+}
+
+fn expand_word_braces(parts: Vec<WordPart>) -> Vec<Vec<WordPart>> {
+    let mut results: Vec<Vec<WordPart>> = vec![Vec::new()];
+    for part in parts {
+        match part {
+            WordPart::Brace(alternatives) => {
+                let expanded: Vec<Vec<WordPart>> = alternatives
+                    .into_iter()
+                    .flat_map(|w| expand_word_braces(w.into_parts()))
+                    .collect();
+                if expanded.is_empty() {
+                    continue;
+                }
+                let mut next = Vec::with_capacity(results.len() * expanded.len());
+                for prefix in &results {
+                    for alt in &expanded {
+                        let mut combined = Vec::with_capacity(prefix.len() + alt.len());
+                        combined.extend(prefix.iter().cloned());
+                        combined.extend(alt.iter().cloned());
+                        next.push(combined);
+                    }
+                }
+                results = next;
+            }
+            other => {
+                for r in &mut results {
+                    r.push(other.clone());
+                }
+            }
+        }
+    }
+    results
+}
+
+fn split_ifs_fields(raw: &str) -> (Vec<String>, bool, bool) {
+    let is_ws = |c: char| matches!(c, ' ' | '\t' | '\n' | '\r');
+    let leading_ws = raw.chars().next().is_some_and(is_ws);
+    let trailing_ws = raw.chars().next_back().is_some_and(is_ws);
+    let fields: Vec<String> = raw
+        .split(is_ws)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    (fields, leading_ws, trailing_ws)
+}
+
+#[derive(Clone)]
+enum EvalTextPart {
+    Quoted(OsString),
+    Text(OsString),
+}
+
+impl EvalTextPart {
+    fn as_os(&self) -> &OsStr {
+        match self {
+            EvalTextPart::Quoted(s) | EvalTextPart::Text(s) => s,
+        }
+    }
+}
+
+fn text_parts_concat(parts: Vec<EvalTextPart>) -> OsString {
+    let mut out = OsString::with_capacity(parts.iter().map(|p| p.as_os().len()).sum());
+    for p in parts {
+        out.push(p.as_os());
+    }
+    out
+}
+
+fn expand_unquoted_glob(
+    state: &ShellState,
+    text_parts: Vec<EvalTextPart>,
+    no_glob: bool,
+) -> Result<Vec<OsString>, String> {
+    if no_glob
+        || !text_parts.iter().any(|p| match p {
+            EvalTextPart::Quoted(_) => false,
+            EvalTextPart::Text(t) => t
+                .to_str()
+                .is_some_and(|s| s.chars().any(|c| matches!(c, '?' | '*' | '['))),
+        })
+    {
+        return Ok(vec![text_parts_concat(text_parts)]);
+    }
+
+    let mut current_text = String::new();
+    for part in text_parts {
+        match part {
+            EvalTextPart::Quoted(text) => {
+                let s = text
+                    .to_str()
+                    .ok_or_else(|| "glob: pattern part was not valid utf-8".to_string())?;
+                for c in s.chars() {
+                    if matches!(c, '?' | '*' | '[' | ']') {
+                        current_text.push('[');
+                        current_text.push(c);
+                        current_text.push(']');
+                    } else {
+                        current_text.push(c);
+                    }
+                }
+            }
+            EvalTextPart::Text(text) => {
+                let s = text
+                    .to_str()
+                    .ok_or_else(|| "glob: pattern part was not valid utf-8".to_string())?;
+                current_text.push_str(s);
+            }
+        }
+    }
+
+    let is_abs = Path::new(&current_text).is_absolute();
+    let cwd = state.cwd();
+    let options = state.shell_options();
+    let pattern_text = if !options.contains(ShellOptions::GLOBSTAR) && current_text.contains("**") {
+        let mut res = current_text.clone();
+        while res.contains("**") {
+            res = res.replace("**", "*");
+        }
+        res
+    } else {
+        current_text.clone()
+    };
+    let pattern = if is_abs {
+        pattern_text
+    } else {
+        format!("{}/{}", cwd.display(), pattern_text)
+    };
+    let opts = glob::MatchOptions {
+        case_sensitive: false,
+        require_literal_separator: true,
+        require_literal_leading_dot: true,
+    };
+    match glob::glob_with(&pattern, opts) {
+        Ok(paths) => {
+            let paths: Vec<PathBuf> = paths.into_iter().filter_map(Result::ok).collect();
+            if paths.is_empty() {
+                if options.contains(ShellOptions::FAILGLOB) {
+                    Err(format!("glob: no matches found '{pattern}'"))
+                } else if options.contains(ShellOptions::NULLGLOB) {
+                    Ok(Vec::new())
+                } else {
+                    Ok(vec![current_text.into()])
+                }
+            } else if is_abs {
+                Ok(paths.into_iter().map(|p| p.into_os_string()).collect())
+            } else {
+                Ok(paths
+                    .into_iter()
+                    .map(|p| {
+                        p.strip_prefix(cwd)
+                            .map(|rel| rel.to_path_buf().into_os_string())
+                            .unwrap_or_else(|_| p.into_os_string())
+                    })
+                    .collect())
+            }
+        }
+        Err(err) => {
+            if options.contains(ShellOptions::FAILGLOB) {
+                Err(format!("glob: no matches found '{pattern}'. {err}"))
+            } else if options.contains(ShellOptions::NULLGLOB) {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![current_text.into()])
+            }
+        }
+    }
+}
+
+fn execute_sub_raw<'a>(
+    sub: SequentialList,
+    state: &'a ShellState,
+    stdin: ShellPipeReader,
+    stderr: ShellPipeWriter,
+    table: &'a RewriteTable,
+) -> LocalBoxFuture<'a, Result<OsString, String>> {
+    Box::pin(async move {
+        let mut list = sub;
+        rewrite_shell_words_into(&mut list, table);
+        rewrite_dynamic_commands(&mut list);
+        let (stdout_r, stdout_w) = pipe();
+        let out_handle = tokio::task::spawn_blocking(move || {
+            let mut buf = Vec::new();
+            let _ = stdout_r.pipe_to(&mut buf);
+            buf
+        });
+        let _ = execute_with_pipes(list, state.with_child_signal(), stdin, stdout_w, stderr).await;
+        let data = trim_trailing_cmd_newlines(out_handle.await.unwrap_or_default());
+        Ok(bytes_to_os_string(data))
+    })
+}
+
+fn eval_param_word_str<'a>(
+    word: &'a str,
+    preserve_glob_escapes: bool,
+    state: &'a mut ShellState,
+    changes: &'a mut Vec<EnvChange>,
+    stdin: ShellPipeReader,
+    stderr: ShellPipeWriter,
+    table: &'a RewriteTable,
+) -> LocalBoxFuture<'a, Result<String, String>> {
+    Box::pin(async move {
+        if word.is_empty() {
+            return Ok(String::new());
+        }
+        let has_magic = word.contains('$')
+            || word.contains('`')
+            || word.contains('"')
+            || word.contains('\'')
+            || word.starts_with('~');
+        if !has_magic && (preserve_glob_escapes || !word.contains('\\')) {
+            return Ok(word.to_string());
+        }
+        let p1 = preprocess_command(word);
+        let p2 = preprocess_param_expansions(&p1)?;
+        let p3 = preprocess_arithmetic(&p2)?;
+        let dummy = if !p3.contains('"') && !p3.contains('\'') {
+            format!("__w \"{p3}\"")
+        } else {
+            format!("__w {p3}")
+        };
+        let mut parsed =
+            parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
+        uppercase_var_names(&mut parsed);
+        let Some(first_item) = parsed.items.pop() else {
+            return Ok(String::new());
+        };
+        let deno_task_shell::parser::Sequence::Pipeline(p) = first_item.sequence else {
+            return Ok(String::new());
+        };
+        let deno_task_shell::parser::PipelineInner::Command(c) = p.inner else {
+            return Ok(String::new());
+        };
+        let deno_task_shell::parser::CommandInner::Simple(mut s) = c.inner else {
+            return Ok(String::new());
+        };
+        if !s.args.is_empty() {
+            s.args.remove(0);
+        }
+        let mut out_parts = Vec::new();
+        for w in s.args {
+            let evaluated = eval_word_parts_bash(
+                w.into_parts(),
+                true,
+                true,
+                state,
+                changes,
+                stdin.clone(),
+                stderr.clone(),
+                table,
+            )
+            .await?;
+            for item in evaluated {
+                out_parts.push(item.to_string_lossy().into_owned());
+            }
+        }
+        Ok(out_parts.join(" "))
+    })
+}
+
+fn eval_param_body<'a>(
+    body: &'a str,
+    state: &'a mut ShellState,
+    changes: &'a mut Vec<EnvChange>,
+    stdin: ShellPipeReader,
+    stderr: ShellPipeWriter,
+    table: &'a RewriteTable,
+) -> LocalBoxFuture<'a, Result<OsString, String>> {
+    Box::pin(async move {
+        let spec = parse_param_spec(body)?;
+        let raw_val = state
+            .get_var(OsStr::new(spec.var))
+            .map(|v| v.to_string_lossy().into_owned());
+        let is_set = |colon: bool| match &raw_val {
+            None => false,
+            Some(v) => !colon || !v.is_empty(),
+        };
+        let res = match spec.op {
+            ParamOp::Value => raw_val.unwrap_or_default(),
+            ParamOp::Len => raw_val.map_or(0, |v| v.chars().count()).to_string(),
+            ParamOp::Default { colon, word } => {
+                if is_set(colon) {
+                    raw_val.unwrap_or_default()
+                } else {
+                    eval_param_word_str(word, false, state, changes, stdin, stderr, table).await?
+                }
+            }
+            ParamOp::Assign { colon, word } => {
+                if is_set(colon) {
+                    raw_val.unwrap_or_default()
+                } else {
+                    let val =
+                        eval_param_word_str(word, false, state, changes, stdin, stderr, table)
+                            .await?;
+                    let ch = EnvChange::SetShellVar(
+                        canon_var_name(spec.var),
+                        OsString::from(&val),
+                    );
+                    state.apply_change(&ch);
+                    changes.push(ch);
+                    val
+                }
+            }
+            ParamOp::Alternate { colon, word } => {
+                if is_set(colon) {
+                    eval_param_word_str(word, false, state, changes, stdin, stderr, table).await?
+                } else {
+                    String::new()
+                }
+            }
+            ParamOp::Error { colon, word } => {
+                if is_set(colon) {
+                    raw_val.unwrap_or_default()
+                } else {
+                    let msg = if word.is_empty() {
+                        "parameter null or not set".to_string()
+                    } else {
+                        eval_param_word_str(word, false, state, changes, stdin, stderr, table)
+                            .await?
+                    };
+                    return Err(format!("{}: {msg}", spec.var));
+                }
+            }
+            ParamOp::StripPrefix { longest, pat } => {
+                let val = raw_val.unwrap_or_default();
+                let pat_val =
+                    eval_param_word_str(pat, true, state, changes, stdin, stderr, table).await?;
+                param_glob_strip(&val, &pat_val, true, longest)
+            }
+            ParamOp::StripSuffix { longest, pat } => {
+                let val = raw_val.unwrap_or_default();
+                let pat_val =
+                    eval_param_word_str(pat, true, state, changes, stdin, stderr, table).await?;
+                param_glob_strip(&val, &pat_val, false, longest)
+            }
+        };
+        Ok(OsString::from(res))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_word_parts_inner_bash<'a>(
+    parts: Vec<WordPart>,
+    in_quotes: bool,
+    no_word_split: bool,
+    no_glob: bool,
+    state: &'a mut ShellState,
+    changes: &'a mut Vec<EnvChange>,
+    stdin: ShellPipeReader,
+    stderr: ShellPipeWriter,
+    table: &'a RewriteTable,
+) -> LocalBoxFuture<'a, Result<Vec<OsString>, String>> {
+    Box::pin(async move {
+        let mut result: Vec<OsString> = Vec::new();
+        let mut current_text: Vec<EvalTextPart> = Vec::new();
+        for part in parts {
+            let expanded_val: Option<OsString> = match part {
+                WordPart::Text(text) => {
+                    if in_quotes {
+                        current_text.push(EvalTextPart::Quoted(text.into()));
+                    } else {
+                        current_text.push(EvalTextPart::Text(text.into()));
+                    }
+                    None
+                }
+                WordPart::Variable(name) => state.get_var(OsStr::new(&name)).cloned(),
+                WordPart::Tilde => {
+                    let home = dirs_home_for_state(state)
+                        .ok_or_else(|| "failed resolving home directory for tilde expansion".to_string())?;
+                    if in_quotes {
+                        current_text.push(EvalTextPart::Quoted(home));
+                    } else {
+                        current_text.push(EvalTextPart::Text(home));
+                    }
+                    None
+                }
+                WordPart::Command(sub) => {
+                    let val = if let Some(hex) = is_param_subst_list(&sub) {
+                        let body = decode_hex(hex)?;
+                        eval_param_body(
+                            &body,
+                            state,
+                            changes,
+                            stdin.clone(),
+                            stderr.clone(),
+                            table,
+                        )
+                        .await?
+                    } else {
+                        execute_sub_raw(sub, state, stdin.clone(), stderr.clone(), table).await?
+                    };
+                    Some(val)
+                }
+                WordPart::Quoted(inner) => {
+                    let evaluated = eval_word_parts_inner_bash(
+                        inner,
+                        true,
+                        true,
+                        true,
+                        state,
+                        changes,
+                        stdin.clone(),
+                        stderr.clone(),
+                        table,
+                    )
+                    .await?;
+                    let mut combined = OsString::new();
+                    for item in evaluated {
+                        combined.push(item);
+                    }
+                    current_text.push(EvalTextPart::Quoted(combined));
+                    None
+                }
+                WordPart::Brace(_) => None,
+            };
+
+            if let Some(val) = expanded_val {
+                if in_quotes || no_word_split {
+                    if in_quotes {
+                        current_text.push(EvalTextPart::Quoted(val));
+                    } else {
+                        current_text.push(EvalTextPart::Text(val));
+                    }
+                } else {
+                    let lossy = val.to_string_lossy();
+                    let (fields, leading_ws, trailing_ws) = split_ifs_fields(&lossy);
+                    if fields.is_empty() {
+                        if leading_ws && !current_text.is_empty() {
+                            result.extend(expand_unquoted_glob(
+                                state,
+                                std::mem::take(&mut current_text),
+                                no_glob,
+                            )?);
+                        }
+                        continue;
+                    }
+                    if leading_ws && !current_text.is_empty() {
+                        result.extend(expand_unquoted_glob(
+                            state,
+                            std::mem::take(&mut current_text),
+                            no_glob,
+                        )?);
+                    }
+                    let n = fields.len();
+                    for (idx, f) in fields.into_iter().enumerate() {
+                        current_text.push(EvalTextPart::Text(f.into()));
+                        if idx + 1 < n || trailing_ws {
+                            result.extend(expand_unquoted_glob(
+                                state,
+                                std::mem::take(&mut current_text),
+                                no_glob,
+                            )?);
+                        }
+                    }
+                }
+            }
+        }
+        if !current_text.is_empty() {
+            if in_quotes || no_word_split {
+                result.push(text_parts_concat(current_text));
+            } else {
+                result.extend(expand_unquoted_glob(state, current_text, no_glob)?);
+            }
+        }
+        Ok(result)
+    })
+}
+
+fn dirs_home_for_state(state: &ShellState) -> Option<OsString> {
+    if cfg!(windows) {
+        state
+            .get_var(OsStr::new("USERPROFILE"))
+            .or_else(|| state.get_var(OsStr::new("HOME")))
+            .cloned()
+    } else {
+        state.get_var(OsStr::new("HOME")).cloned()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_word_parts_bash<'a>(
+    parts: Vec<WordPart>,
+    is_assignment: bool,
+    no_glob: bool,
+    state: &'a mut ShellState,
+    changes: &'a mut Vec<EnvChange>,
+    stdin: ShellPipeReader,
+    stderr: ShellPipeWriter,
+    table: &'a RewriteTable,
+) -> LocalBoxFuture<'a, Result<Vec<OsString>, String>> {
+    Box::pin(async move {
+        let mut all = Vec::new();
+        for branch in expand_word_braces(parts) {
+            let res = eval_word_parts_inner_bash(
+                branch,
+                false,
+                is_assignment,
+                no_glob || is_assignment,
+                state,
+                changes,
+                stdin.clone(),
+                stderr.clone(),
+                table,
+            )
+            .await?;
+            if is_assignment {
+                let mut joined = OsString::new();
+                for item in res {
+                    joined.push(item);
+                }
+                all.push(joined);
+            } else {
+                all.extend(res);
+            }
+        }
+        Ok(all)
+    })
+}
+
+struct ParamCommand {
+    ctx: ExecCtx,
+    table: RewriteTable,
+}
+
+impl ShellCommand for ParamCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let Some(hex) = context.args.first().and_then(|a| a.to_str()).map(str::to_string) else {
+            let _ = context.stderr.write_line("parameter expansion missing body");
+            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
+        };
+        let table = self.table.clone();
+        Box::pin(async move {
+            let body = match decode_hex(&hex) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = context.stderr.write_line(&e);
+                    return ExecuteResult::from_exit_code(1);
+                }
+            };
+            let mut eval_state = context.state.clone();
+            let mut changes = Vec::new();
+            match eval_param_body(
+                &body,
+                &mut eval_state,
+                &mut changes,
+                context.stdin,
+                context.stderr.clone(),
+                &table,
+            )
+            .await
+            {
+                Ok(val) => {
+                    let _ = context.stdout.write_all(val.to_string_lossy().as_bytes());
+                    ExecuteResult::Continue(0, changes, Vec::new())
+                }
+                Err(msg) => {
+                    let _ = context.stderr.write_line(&msg);
+                    ExecuteResult::Continue(1, changes, Vec::new())
+                }
+            }
+        })
+    }
+}
+
+struct SetVarCommand {
+    ctx: ExecCtx,
+    table: RewriteTable,
+}
+
+impl ShellCommand for SetVarCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let entry = context
+            .args
+            .first()
+            .and_then(|a| a.to_str())
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|idx| self.table.get(idx));
+        let Some(RewriteEntry::SetVar(env_var)) = entry else {
+            let _ = context.stderr.write_line("internal setvar entry missing");
+            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(127)));
+        };
+        let table = self.table.clone();
+        Box::pin(async move {
+            let mut eval_state = context.state.clone();
+            let mut changes = Vec::new();
+            let vals = match eval_word_parts_bash(
+                env_var.value.into_parts(),
+                true,
+                true,
+                &mut eval_state,
+                &mut changes,
+                context.stdin,
+                context.stderr.clone(),
+                &table,
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(msg) => {
+                    let _ = context.stderr.write_line(&msg);
+                    return ExecuteResult::Continue(1, changes, Vec::new());
+                }
+            };
+            let val = vals.into_iter().next().unwrap_or_default();
+            changes.push(EnvChange::SetShellVar(canon_var_name(&env_var.name), val));
+            ExecuteResult::Continue(0, changes, Vec::new())
+        })
+    }
+}
+
+struct WordExecCommand {
+    ctx: ExecCtx,
+    deadline: Option<Instant>,
+    table: RewriteTable,
+}
+
+impl ShellCommand for WordExecCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        let entry = context
+            .args
+            .first()
+            .and_then(|a| a.to_str())
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|idx| self.table.get(idx));
+        let Some(RewriteEntry::ExecCmd { command, redirect }) = entry else {
+            let _ = context.stderr.write_line("internal word_exec entry missing");
+            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(127)));
+        };
+        let ctx = self.ctx.clone();
+        let deadline = self.deadline;
+        let table = self.table.clone();
+        Box::pin(async move {
+            let mut eval_state = context.state.clone();
+            let mut changes = Vec::new();
+
+            let mut evaluated_args = Vec::new();
+            for w in command.args {
+                match eval_word_parts_bash(
+                    w.into_parts(),
+                    false,
+                    false,
+                    &mut eval_state,
+                    &mut changes,
+                    context.stdin.clone(),
+                    context.stderr.clone(),
+                    &table,
+                )
+                .await
+                {
+                    Ok(items) => evaluated_args.extend(items),
+                    Err(msg) => {
+                        let _ = context.stderr.write_line(&msg);
+                        return ExecuteResult::Continue(1, changes, Vec::new());
+                    }
+                }
+            }
+
+            let mut run_stdin = context.stdin.clone();
+            let mut run_stdout = context.stdout.clone();
+            let mut run_stderr = context.stderr.clone();
+
+            if let Some(redir) = redirect {
+                match &redir.io_file {
+                    IoFile::Word(w) => {
+                        let targets = match eval_word_parts_bash(
+                            w.clone().into_parts(),
+                            false,
+                            false,
+                            &mut eval_state,
+                            &mut changes,
+                            context.stdin.clone(),
+                            context.stderr.clone(),
+                            &table,
+                        )
+                        .await
+                        {
+                            Ok(v) => v,
+                            Err(msg) => {
+                                let _ = context.stderr.write_line(&msg);
+                                return ExecuteResult::Continue(1, changes, Vec::new());
+                            }
+                        };
+                        if targets.len() != 1 {
+                            let _ = context.stderr.write_line(&format!(
+                                "redirect path must be 1 argument, but found {}",
+                                targets.len()
+                            ));
+                            return ExecuteResult::Continue(1, changes, Vec::new());
+                        }
+                        let raw_path = targets[0].to_string_lossy().into_owned();
+                        if raw_path.is_empty() {
+                            let _ = context.stderr.write_line("redirect path was empty");
+                            return ExecuteResult::Continue(1, changes, Vec::new());
+                        }
+                        match &redir.op {
+                            RedirectOp::Input(RedirectOpInput::Redirect) => {
+                                if redir.maybe_fd.is_some() {
+                                    let _ = context
+                                        .stderr
+                                        .write_line("input redirects with file descriptors are not supported");
+                                    return ExecuteResult::Continue(1, changes, Vec::new());
+                                }
+                                let resolved = resolve_arg_path(eval_state.cwd(), &raw_path);
+                                if let Some(ref root) = ctx.root {
+                                    if let Err(msg) = check_path_within_root_access(
+                                        root,
+                                        &resolved,
+                                        PathAccess::Read,
+                                    ) {
+                                        let _ = context.stderr.write_line(&msg);
+                                        return ExecuteResult::Continue(1, changes, Vec::new());
+                                    }
+                                }
+                                match File::open(&resolved) {
+                                    Ok(f) => run_stdin = ShellPipeReader::from_std(f),
+                                    Err(err) => {
+                                        let _ = context.stderr.write_line(&format!(
+                                            "error opening file for redirect ({}). {err:#}",
+                                            resolved.display()
+                                        ));
+                                        return ExecuteResult::Continue(1, changes, Vec::new());
+                                    }
+                                }
+                            }
+                            RedirectOp::Output(op) => {
+                                let pipe_w = if raw_path == "/dev/null"
+                                    || raw_path.eq_ignore_ascii_case("NUL")
+                                {
+                                    ShellPipeWriter::null()
+                                } else {
+                                    let norm = normalize_windows_path(&raw_path);
+                                    let resolved = if norm.is_absolute() {
+                                        norm
+                                    } else {
+                                        resolve_arg_path(eval_state.cwd(), &raw_path)
+                                    };
+                                    if let Some(ref root) = ctx.root {
+                                        if let Err(msg) = check_path_within_root_access(
+                                            root,
+                                            &resolved,
+                                            PathAccess::Write,
+                                        ) {
+                                            let _ = context.stderr.write_line(&msg);
+                                            return ExecuteResult::Continue(1, changes, Vec::new());
+                                        }
+                                    }
+                                    workspace_cache::global().invalidate_file_mutation(&resolved, true);
+                                    let is_append = *op == RedirectOpOutput::Append;
+                                    match std::fs::OpenOptions::new()
+                                        .write(true)
+                                        .create(true)
+                                        .append(is_append)
+                                        .truncate(!is_append)
+                                        .open(&resolved)
+                                    {
+                                        Ok(f) => ShellPipeWriter::from_std(f),
+                                        Err(err) => {
+                                            let _ = context.stderr.write_line(&format!(
+                                                "error opening file for redirect ({}). {err:#}",
+                                                resolved.display()
+                                            ));
+                                            return ExecuteResult::Continue(1, changes, Vec::new());
+                                        }
+                                    }
+                                };
+                                match redir.maybe_fd {
+                                    Some(RedirectFd::Fd(2)) => run_stderr = pipe_w,
+                                    Some(RedirectFd::Fd(1)) | None => run_stdout = pipe_w,
+                                    Some(RedirectFd::StdoutStderr) => {
+                                        run_stdout = pipe_w.clone();
+                                        run_stderr = pipe_w;
+                                    }
+                                    Some(RedirectFd::Fd(_)) => {
+                                        let _ = context.stderr.write_line(
+                                            "only redirecting to stdout (1) and stderr (2) is supported",
+                                        );
+                                        return ExecuteResult::Continue(1, changes, Vec::new());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    IoFile::Fd(fd) => {
+                        if let RedirectOp::Output(_) = &redir.op {
+                            if *fd == 1 && redir.maybe_fd == Some(RedirectFd::Fd(2)) {
+                                run_stderr = run_stdout.clone();
+                            } else if *fd == 2
+                                && matches!(redir.maybe_fd, Some(RedirectFd::Fd(1)) | None)
+                            {
+                                run_stdout = run_stderr.clone();
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut cmd_state = eval_state.clone();
+            for ev in command.env_vars {
+                match eval_word_parts_bash(
+                    ev.value.into_parts(),
+                    true,
+                    true,
+                    &mut eval_state,
+                    &mut changes,
+                    context.stdin.clone(),
+                    context.stderr.clone(),
+                    &table,
+                )
+                .await
+                {
+                    Ok(vals) => {
+                        let v = vals.into_iter().next().unwrap_or_default();
+                        cmd_state.apply_env_var(OsStr::new(&ev.name), OsStr::new(&v));
+                    }
+                    Err(msg) => {
+                        let _ = context.stderr.write_line(&msg);
+                        return ExecuteResult::Continue(1, changes, Vec::new());
+                    }
+                }
+            }
+
+            if evaluated_args.is_empty() {
+                return ExecuteResult::Continue(0, changes, Vec::new());
+            }
+
+            let cmd_os = evaluated_args[0].clone();
+            let cmd_str = cmd_os.to_string_lossy().into_owned();
+            if cmd_str.is_empty() {
+                let _ = run_stderr.write_line("command name was empty");
+                return ExecuteResult::Continue(1, changes, Vec::new());
+            }
+            if matches!(
+                cmd_str.as_str(),
+                DYN_EXEC_INTERNAL | WORD_EXEC_INTERNAL | WORD_SETVAR_INTERNAL | PARAM_EXEC_INTERNAL
+            ) {
+                let _ = run_stderr.write_line(&format!("{cmd_str}: command not found"));
+                return ExecuteResult::Continue(127, changes, Vec::new());
+            }
+
+            let resolved_cmd = cmd_state.resolve_custom_command(&cmd_os).or_else(|| {
+                let lower = cmd_str.to_ascii_lowercase();
+                if is_builtin_name(&lower) {
+                    cmd_state.resolve_custom_command(OsStr::new(&lower))
+                } else {
+                    None
+                }
+            });
+
+            let res = if let Some(cmd_impl) = resolved_cmd {
+                evaluated_args.remove(0);
+                let sub_ctx = ShellCommandContext {
+                    args: evaluated_args,
+                    state: cmd_state,
+                    stdin: run_stdin,
+                    stdout: run_stdout,
+                    stderr: run_stderr,
+                    execute_command_args: context.execute_command_args,
+                };
+                cmd_impl.execute(sub_ctx).await
+            } else {
+                evaluated_args.remove(0);
+                let sub_ctx = ShellCommandContext {
+                    args: evaluated_args,
+                    state: cmd_state,
+                    stdin: run_stdin,
+                    stdout: run_stdout,
+                    stderr: run_stderr,
+                    execute_command_args: context.execute_command_args,
+                };
+                ExternalWinCommand {
+                    command_name: cmd_str,
+                    ctx,
+                    deadline,
+                }
+                .execute(sub_ctx)
+                .await
+            };
+
+            if changes.is_empty() {
+                res
+            } else {
+                match res {
+                    ExecuteResult::Exit(code, handles) => ExecuteResult::Exit(code, handles),
+                    ExecuteResult::Continue(code, sub_changes, handles) => {
+                        changes.extend(sub_changes);
+                        ExecuteResult::Continue(code, changes, handles)
+                    }
+                }
+            }
+        })
+    }
+}
+
 fn build_custom_commands(
     ctx: &ExecCtx,
     info: &AstWalkInfo,
     deadline: Option<Instant>,
+    table: &RewriteTable,
 ) -> HashMap<String, Rc<dyn ShellCommand>> {
     let mut map: HashMap<String, Rc<dyn ShellCommand>> = HashMap::new();
     for spec in BUILTIN_REGISTRY {
@@ -1247,6 +2172,28 @@ fn build_custom_commands(
     map.insert(
         ARITH_EXEC_INTERNAL.to_string(),
         Rc::new(ArithCommand { ctx: ctx.clone() }),
+    );
+    map.insert(
+        PARAM_EXEC_INTERNAL.to_string(),
+        Rc::new(ParamCommand {
+            ctx: ctx.clone(),
+            table: table.clone(),
+        }),
+    );
+    map.insert(
+        WORD_SETVAR_INTERNAL.to_string(),
+        Rc::new(SetVarCommand {
+            ctx: ctx.clone(),
+            table: table.clone(),
+        }),
+    );
+    map.insert(
+        WORD_EXEC_INTERNAL.to_string(),
+        Rc::new(WordExecCommand {
+            ctx: ctx.clone(),
+            deadline,
+            table: table.clone(),
+        }),
     );
     for alias in &info.builtin_aliases {
         let lower = alias.to_ascii_lowercase();
@@ -2448,8 +3395,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     }
 
     let normalized_cmd = preprocess_command(cmd);
+    let param_cmd =
+        preprocess_param_expansions(&normalized_cmd).map_err(anyhow::Error::msg)?;
     let arith_cmd =
-        preprocess_arithmetic(&normalized_cmd).map_err(anyhow::Error::msg)?;
+        preprocess_arithmetic(&param_cmd).map_err(anyhow::Error::msg)?;
     let mut list =
         parser::parse(&arith_cmd).map_err(|e| anyhow::anyhow!("shell parse error: {e}"))?;
 
@@ -2482,6 +3431,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         }
     }
     uppercase_var_names(&mut list);
+    let rewrite_table = rewrite_shell_words(&mut list);
     rewrite_dynamic_commands(&mut list);
 
     let stats = Arc::new(ExecStats::default());
@@ -2551,7 +3501,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         tokio::task::spawn_blocking(move || -> anyhow::Result<(i32, String, String)> {
             let local = tokio::task::LocalSet::new();
             handle.block_on(local.run_until(async move {
-                let custom_commands = build_custom_commands(&ctx, &ast_info, deadline);
+                let custom_commands = build_custom_commands(&ctx, &ast_info, deadline, &rewrite_table);
                 let kill_signal = KillSignal::default();
                 let state = ShellState::new(
                     env_vars,

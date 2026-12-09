@@ -17,6 +17,9 @@ use super::fs_ops::{parse_slice_line_count, SliceCount};
 pub(super) type FetchPipeSpec = (Vec<String>, bool, Option<usize>);
 pub(super) const DYN_EXEC_INTERNAL: &str = "__fastsh_dyn_exec";
 pub(super) const ARITH_EXEC_INTERNAL: &str = "__fastsh_arith";
+pub(super) const PARAM_EXEC_INTERNAL: &str = "__fastsh_param";
+pub(super) const WORD_EXEC_INTERNAL: &str = "__fastsh_word_exec";
+pub(super) const WORD_SETVAR_INTERNAL: &str = "__fastsh_setvar";
 
 const HEAD_PIPE_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("quiet", Some('q'), Some("quiet")).with_aliases(&["silent"]),
@@ -1522,6 +1525,448 @@ pub(super) fn preprocess_arithmetic(cmd: &str) -> Result<String, String> {
     Ok(out)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ParamOp<'a> {
+    Value,
+    Len,
+    Default { colon: bool, word: &'a str },
+    Assign { colon: bool, word: &'a str },
+    Alternate { colon: bool, word: &'a str },
+    Error { colon: bool, word: &'a str },
+    StripPrefix { longest: bool, pat: &'a str },
+    StripSuffix { longest: bool, pat: &'a str },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ParamSpec<'a> {
+    pub var: &'a str,
+    pub op: ParamOp<'a>,
+}
+
+fn is_valid_param_var_name(name: &str) -> bool {
+    if name == "?" {
+        return true;
+    }
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+pub(super) fn parse_param_spec(body: &str) -> Result<ParamSpec<'_>, String> {
+    if body.is_empty() {
+        return Err("shell parse error: empty parameter expansion `${}`".to_string());
+    }
+    if let Some(rest) = body.strip_prefix('#') {
+        if is_valid_param_var_name(rest) {
+            return Ok(ParamSpec {
+                var: rest,
+                op: ParamOp::Len,
+            });
+        }
+        return Err(format!(
+            "shell parse error: unsupported parameter expansion `${{{body}}}`"
+        ));
+    }
+    let var_len = if body.starts_with('?') {
+        1
+    } else {
+        let bytes = body.as_bytes();
+        if !bytes[0].is_ascii_alphabetic() && bytes[0] != b'_' {
+            return Err(format!(
+                "shell parse error: unsupported parameter expansion `${{{body}}}`"
+            ));
+        }
+        let mut k = 1usize;
+        while k < bytes.len() && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+            k += 1;
+        }
+        k
+    };
+    let var = &body[..var_len];
+    let tail = &body[var_len..];
+    if tail.is_empty() {
+        return Ok(ParamSpec {
+            var,
+            op: ParamOp::Value,
+        });
+    }
+    let op = if let Some(rest) = tail.strip_prefix(':') {
+        if let Some(word) = rest.strip_prefix('-') {
+            ParamOp::Default { colon: true, word }
+        } else if let Some(word) = rest.strip_prefix('=') {
+            ParamOp::Assign { colon: true, word }
+        } else if let Some(word) = rest.strip_prefix('+') {
+            ParamOp::Alternate { colon: true, word }
+        } else if let Some(word) = rest.strip_prefix('?') {
+            ParamOp::Error { colon: true, word }
+        } else {
+            return Err(format!(
+                "shell parse error: unsupported parameter expansion `${{{body}}}`"
+            ));
+        }
+    } else if let Some(word) = tail.strip_prefix('-') {
+        ParamOp::Default { colon: false, word }
+    } else if let Some(word) = tail.strip_prefix('=') {
+        ParamOp::Assign { colon: false, word }
+    } else if let Some(word) = tail.strip_prefix('+') {
+        ParamOp::Alternate { colon: false, word }
+    } else if let Some(word) = tail.strip_prefix('?') {
+        ParamOp::Error { colon: false, word }
+    } else if let Some(pat) = tail.strip_prefix("##") {
+        ParamOp::StripPrefix { longest: true, pat }
+    } else if let Some(pat) = tail.strip_prefix('#') {
+        ParamOp::StripPrefix {
+            longest: false,
+            pat,
+        }
+    } else if let Some(pat) = tail.strip_prefix("%%") {
+        ParamOp::StripSuffix { longest: true, pat }
+    } else if let Some(pat) = tail.strip_prefix('%') {
+        ParamOp::StripSuffix {
+            longest: false,
+            pat,
+        }
+    } else {
+        return Err(format!(
+            "shell parse error: unsupported parameter expansion `${{{body}}}`"
+        ));
+    };
+    Ok(ParamSpec { var, op })
+}
+
+fn find_param_close(cmd: &str, dollar_pos: usize) -> Option<usize> {
+    let bytes = cmd.as_bytes();
+    let mut i = dollar_pos + 2;
+    let mut brace_depth = 1usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            let ch = cmd[i..].chars().next()?;
+            i += ch.len_utf8();
+            if ch == '\'' {
+                in_sq = false;
+            }
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next_ch = cmd[i + 1..].chars().next()?;
+            i += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if b == b'\'' && !in_dq {
+            in_sq = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = !in_dq;
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"$(") {
+            i = find_cmd_subst_close(cmd, i + 1)?;
+            continue;
+        }
+        if bytes[i..].starts_with(b"${") {
+            brace_depth += 1;
+            i += 2;
+            continue;
+        }
+        if b == b'}' {
+            brace_depth -= 1;
+            if brace_depth == 0 {
+                return Some(i + 1);
+            }
+            i += 1;
+            continue;
+        }
+        let ch = cmd[i..].chars().next()?;
+        i += ch.len_utf8();
+    }
+    None
+}
+
+pub(super) fn encode_hex(s: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(s.len() * 2);
+    for &b in s.as_bytes() {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+pub(super) fn decode_hex(s: &str) -> Result<String, String> {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
+        return Err("invalid parameter encoding".to_string());
+    }
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut raw = Vec::with_capacity(bytes.len() / 2);
+    for &[b0, b1] in bytes.as_chunks::<2>().0 {
+        let hi = hex_val(b0).ok_or_else(|| "invalid parameter hex".to_string())?;
+        let lo = hex_val(b1).ok_or_else(|| "invalid parameter hex".to_string())?;
+        raw.push((hi << 4) | lo);
+    }
+    String::from_utf8(raw).map_err(|_| "non-utf8 parameter spec".to_string())
+}
+
+/// Validates and rewrites POSIX `${...}` parameter expansions before `$(( ))` and `parser::parse`.
+pub(super) fn preprocess_param_expansions(cmd: &str) -> Result<String, String> {
+    if !cmd.contains("${") {
+        return Ok(cmd.to_string());
+    }
+    let bytes = cmd.as_bytes();
+    let mut out = String::with_capacity(cmd.len() + 32);
+    let mut i = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            let ch = cmd[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            if ch == '\'' {
+                in_sq = false;
+            }
+            continue;
+        }
+        if !in_dq && b == b'\'' {
+            in_sq = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = !in_dq;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next_ch = cmd[i + 1..].chars().next().unwrap();
+            out.push('\\');
+            out.push(next_ch);
+            i += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if !in_dq && b == b'#' && (i == 0 || is_shell_op_byte(bytes[i - 1])) {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                let ch = cmd[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"${") {
+            let close = find_param_close(cmd, i)
+                .ok_or_else(|| "shell parse error: unclosed parameter expansion `${`".to_string())?;
+            let body = &cmd[i + 2..close - 1];
+            let _spec = parse_param_spec(body)?;
+            out.push_str(&format!("$({PARAM_EXEC_INTERNAL} {})", encode_hex(body)));
+            i = close;
+            continue;
+        }
+        let ch = cmd[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+enum GlobTok {
+    Star,
+    Any,
+    Literal(char),
+    Class {
+        negated: bool,
+        items: Vec<(char, char)>,
+    },
+}
+
+fn compile_param_glob(pat: &str) -> Vec<GlobTok> {
+    let chars: Vec<char> = pat.chars().collect();
+    let mut toks = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if i + 1 < chars.len() => {
+                toks.push(GlobTok::Literal(chars[i + 1]));
+                i += 2;
+            }
+            '*' => {
+                if !matches!(toks.last(), Some(GlobTok::Star)) {
+                    toks.push(GlobTok::Star);
+                }
+                i += 1;
+            }
+            '?' => {
+                toks.push(GlobTok::Any);
+                i += 1;
+            }
+            '[' => {
+                let mut j = i + 1;
+                let negated = j < chars.len() && matches!(chars[j], '!' | '^');
+                if negated {
+                    j += 1;
+                }
+                let mut items = Vec::new();
+                let mut closed = false;
+                if j < chars.len() && chars[j] == ']' {
+                    items.push((']', ']'));
+                    j += 1;
+                }
+                while j < chars.len() {
+                    if chars[j] == ']' {
+                        closed = true;
+                        j += 1;
+                        break;
+                    }
+                    let start_c = if chars[j] == '\\' && j + 1 < chars.len() {
+                        j += 1;
+                        let c = chars[j];
+                        j += 1;
+                        c
+                    } else {
+                        let c = chars[j];
+                        j += 1;
+                        c
+                    };
+                    if j + 1 < chars.len() && chars[j] == '-' && chars[j + 1] != ']' {
+                        j += 1;
+                        let end_c = if chars[j] == '\\' && j + 1 < chars.len() {
+                            j += 1;
+                            let c = chars[j];
+                            j += 1;
+                            c
+                        } else {
+                            let c = chars[j];
+                            j += 1;
+                            c
+                        };
+                        let (lo, hi) = if start_c <= end_c {
+                            (start_c, end_c)
+                        } else {
+                            (end_c, start_c)
+                        };
+                        items.push((lo, hi));
+                    } else {
+                        items.push((start_c, start_c));
+                    }
+                }
+                if closed {
+                    toks.push(GlobTok::Class { negated, items });
+                    i = j;
+                } else {
+                    toks.push(GlobTok::Literal('['));
+                    i += 1;
+                }
+            }
+            c => {
+                toks.push(GlobTok::Literal(c));
+                i += 1;
+            }
+        }
+    }
+    toks
+}
+
+fn param_glob_matches(toks: &[GlobTok], text: &str) -> bool {
+    let sc: Vec<char> = text.chars().collect();
+    let m = sc.len();
+    let mut dp = vec![false; m + 1];
+    dp[0] = true;
+    for tok in toks {
+        let mut next = vec![false; m + 1];
+        match tok {
+            GlobTok::Star => {
+                let mut seen = false;
+                for j in 0..=m {
+                    seen |= dp[j];
+                    next[j] = seen;
+                }
+            }
+            GlobTok::Any => {
+                next[1..(m + 1)].copy_from_slice(&dp[..m]);
+            }
+            GlobTok::Literal(c) => {
+                for j in 0..m {
+                    if dp[j] && sc[j] == *c {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobTok::Class { negated, items } => {
+                for j in 0..m {
+                    if dp[j] {
+                        let ch = sc[j];
+                        let in_set = items.iter().any(|&(lo, hi)| ch >= lo && ch <= hi);
+                        if in_set != *negated {
+                            next[j + 1] = true;
+                        }
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[m]
+}
+
+pub(super) fn param_glob_strip(
+    val: &str,
+    pat: &str,
+    from_prefix: bool,
+    longest: bool,
+) -> String {
+    let toks = compile_param_glob(pat);
+    let mut bounds: Vec<usize> = val.char_indices().map(|(i, _)| i).collect();
+    bounds.push(val.len());
+    if from_prefix {
+        if longest {
+            for &idx in bounds.iter().rev() {
+                if param_glob_matches(&toks, &val[..idx]) {
+                    return val[idx..].to_string();
+                }
+            }
+        } else {
+            for &idx in &bounds {
+                if param_glob_matches(&toks, &val[..idx]) {
+                    return val[idx..].to_string();
+                }
+            }
+        }
+    } else if longest {
+        for &idx in &bounds {
+            if param_glob_matches(&toks, &val[idx..]) {
+                return val[..idx].to_string();
+            }
+        }
+    } else {
+        for &idx in bounds.iter().rev() {
+            if param_glob_matches(&toks, &val[idx..]) {
+                return val[..idx].to_string();
+            }
+        }
+    }
+    val.to_string()
+}
+
 pub(super) fn parse_head_limit_from_pipeline(inner: &PipelineInner) -> Option<usize> {
     if let PipelineInner::Command(c) = inner {
         if let CommandInner::Simple(s) = &c.inner {
@@ -2109,7 +2554,10 @@ fn collect_command(
                                 info.sim_cwd = None;
                             }
                         }
-                    } else if !info.externals.contains(&name) {
+                    } else if name != ARITH_EXEC_INTERNAL
+                        && name != PARAM_EXEC_INTERNAL
+                        && !info.externals.contains(&name)
+                    {
                         info.externals.push(name);
                     }
                 } else {
@@ -2197,6 +2645,215 @@ fn uppercase_pipeline(inner: &mut PipelineInner) {
                 uppercase_var_names(sub);
             }
             uppercase_pipeline(&mut ps.next);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum RewriteEntry {
+    SetVar(parser::EnvVar),
+    ExecCmd {
+        command: parser::SimpleCommand,
+        redirect: Option<parser::Redirect>,
+    },
+}
+
+#[derive(Clone, Default)]
+pub(super) struct RewriteTable {
+    entries: std::sync::Arc<parking_lot::Mutex<Vec<RewriteEntry>>>,
+}
+
+impl RewriteTable {
+    pub(super) fn get(&self, idx: usize) -> Option<RewriteEntry> {
+        self.entries.lock().get(idx).cloned()
+    }
+
+    fn push(&self, entry: RewriteEntry) -> usize {
+        let mut guard = self.entries.lock();
+        let idx = guard.len();
+        guard.push(entry);
+        idx
+    }
+}
+
+pub(super) fn is_param_subst_list(list: &SequentialList) -> Option<&str> {
+    let [item] = list.items.as_slice() else {
+        return None;
+    };
+    if item.is_async {
+        return None;
+    }
+    let Sequence::Pipeline(p) = &item.sequence else {
+        return None;
+    };
+    if p.negated {
+        return None;
+    }
+    let PipelineInner::Command(c) = &p.inner else {
+        return None;
+    };
+    if c.redirect.is_some() {
+        return None;
+    }
+    let CommandInner::Simple(s) = &c.inner else {
+        return None;
+    };
+    if !s.env_vars.is_empty() || s.args.len() != 2 {
+        return None;
+    }
+    if literal_word_text(&s.args[0]).as_deref() != Some(PARAM_EXEC_INTERNAL) {
+        return None;
+    }
+    let [WordPart::Text(hex)] = s.args[1].parts().as_slice() else {
+        return None;
+    };
+    Some(hex.as_str())
+}
+
+fn parts_contain_expansion(parts: &[WordPart]) -> bool {
+    parts.iter().any(|p| match p {
+        WordPart::Variable(_) | WordPart::Command(_) => true,
+        WordPart::Quoted(inner) => parts_contain_expansion(inner),
+        WordPart::Brace(words) => words.iter().any(|w| parts_contain_expansion(w.parts())),
+        _ => false,
+    })
+}
+
+fn parts_have_nested_bash_rewrite(parts: &[WordPart]) -> bool {
+    parts.iter().any(|p| match p {
+        WordPart::Command(sub) => list_needs_bash_rewrite(sub),
+        WordPart::Quoted(inner) => parts_have_nested_bash_rewrite(inner),
+        WordPart::Brace(words) => words
+            .iter()
+            .any(|w| parts_have_nested_bash_rewrite(w.parts())),
+        _ => false,
+    })
+}
+
+fn word_needs_bash_eval(w: &parser::Word) -> bool {
+    w.parts().iter().any(|p| match p {
+        WordPart::Quoted(inner) => parts_contain_expansion(inner),
+        WordPart::Command(sub) => is_param_subst_list(sub).is_some() || list_needs_bash_rewrite(sub),
+        WordPart::Brace(words) => words.iter().any(word_needs_bash_eval),
+        _ => false,
+    }) || parts_have_nested_bash_rewrite(w.parts())
+}
+
+fn word_needs_assign_eval(w: &parser::Word) -> bool {
+    parts_contain_expansion(w.parts())
+}
+
+fn redirect_needs_bash_eval(redir: &parser::Redirect) -> bool {
+    matches!(&redir.io_file, IoFile::Word(w) if word_needs_bash_eval(w) || word_needs_assign_eval(w))
+}
+
+fn list_needs_bash_rewrite(list: &SequentialList) -> bool {
+    list.items.iter().any(|item| seq_needs_bash_rewrite(&item.sequence))
+}
+
+fn seq_needs_bash_rewrite(seq: &Sequence) -> bool {
+    match seq {
+        Sequence::ShellVar(ev) => word_needs_assign_eval(&ev.value),
+        Sequence::Pipeline(p) => pipeline_needs_bash_rewrite(&p.inner),
+        Sequence::BooleanList(b) => {
+            seq_needs_bash_rewrite(&b.current) || seq_needs_bash_rewrite(&b.next)
+        }
+    }
+}
+
+fn pipeline_needs_bash_rewrite(inner: &PipelineInner) -> bool {
+    match inner {
+        PipelineInner::Command(c) => cmd_needs_bash_rewrite(c),
+        PipelineInner::PipeSequence(ps) => {
+            cmd_needs_bash_rewrite(&ps.current) || pipeline_needs_bash_rewrite(&ps.next)
+        }
+    }
+}
+
+fn cmd_needs_bash_rewrite(cmd: &parser::Command) -> bool {
+    if cmd.redirect.as_ref().is_some_and(redirect_needs_bash_eval) {
+        return true;
+    }
+    match &cmd.inner {
+        CommandInner::Simple(s) => {
+            s.args.iter().any(word_needs_bash_eval)
+                || s.env_vars.iter().any(|ev| word_needs_assign_eval(&ev.value))
+        }
+        CommandInner::Subshell(sub) => list_needs_bash_rewrite(sub),
+    }
+}
+
+pub(super) fn rewrite_shell_words(list: &mut SequentialList) -> RewriteTable {
+    let table = RewriteTable::default();
+    rewrite_shell_words_into(list, &table);
+    table
+}
+
+pub(super) fn rewrite_shell_words_into(list: &mut SequentialList, table: &RewriteTable) {
+    for item in &mut list.items {
+        rewrite_words_sequence(&mut item.sequence, table);
+    }
+}
+
+fn rewrite_words_sequence(seq: &mut Sequence, table: &RewriteTable) {
+    match seq {
+        Sequence::ShellVar(ev) => {
+            if word_needs_assign_eval(&ev.value) {
+                let idx = table.push(RewriteEntry::SetVar(ev.clone()));
+                *seq = parser::SimpleCommand {
+                    env_vars: Vec::new(),
+                    args: vec![
+                        parser::Word::new_word(WORD_SETVAR_INTERNAL),
+                        parser::Word::new_word(&idx.to_string()),
+                    ],
+                }
+                .into();
+            }
+        }
+        Sequence::Pipeline(p) => rewrite_words_pipeline(&mut p.inner, table),
+        Sequence::BooleanList(b) => {
+            rewrite_words_sequence(&mut b.current, table);
+            rewrite_words_sequence(&mut b.next, table);
+        }
+    }
+}
+
+fn rewrite_words_pipeline(inner: &mut PipelineInner, table: &RewriteTable) {
+    match inner {
+        PipelineInner::Command(c) => rewrite_words_command(c, table),
+        PipelineInner::PipeSequence(ps) => {
+            rewrite_words_command(&mut ps.current, table);
+            rewrite_words_pipeline(&mut ps.next, table);
+        }
+    }
+}
+
+fn rewrite_words_command(cmd: &mut parser::Command, table: &RewriteTable) {
+    match &mut cmd.inner {
+        CommandInner::Simple(simple) => {
+            let redir_needs = cmd.redirect.as_ref().is_some_and(redirect_needs_bash_eval);
+            let cmd_needs = simple.args.iter().any(word_needs_bash_eval)
+                || simple.env_vars.iter().any(|ev| word_needs_assign_eval(&ev.value))
+                || redir_needs;
+            if cmd_needs {
+                let saved_redir = if redir_needs {
+                    cmd.redirect.take()
+                } else {
+                    None
+                };
+                let idx = table.push(RewriteEntry::ExecCmd {
+                    command: simple.clone(),
+                    redirect: saved_redir,
+                });
+                simple.env_vars.clear();
+                simple.args = vec![
+                    parser::Word::new_word(WORD_EXEC_INTERNAL),
+                    parser::Word::new_word(&idx.to_string()),
+                ];
+            }
+        }
+        CommandInner::Subshell(sub) => {
+            rewrite_shell_words_into(sub, table);
         }
     }
 }

@@ -358,7 +358,7 @@ fn render_rule_content(
         "- Background servers/REPLs: {session_name}, then `read`, `write`, `kill`.\n"
     ));
     out.push_str(
-        "- If `fastsh` reports `shell parse error` or `unsupported flag` (or if arithmetic `$(( ))` produces empty stdout — check `stderr`), fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n",
+        "- If `fastsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n",
     );
     if include_allow_shell {
         out.push_str(
@@ -935,6 +935,7 @@ pub fn run_install_with_paths(
     run_install_filtered(homes, source_exe, dry_run, root, false, false, None)
 }
 
+#[allow(dead_code)]
 pub fn run_install_with_opts(
     homes: &HomePaths,
     source_exe: &Path,
@@ -4752,8 +4753,7 @@ model:
             assert!(!rule.contains("# allow-shell"), "{rule}");
             assert!(rule.contains("shell parse error"), "{rule}");
             assert!(rule.contains("unsupported flag"), "{rule}");
-            assert!(rule.contains("$(("), "{rule}");
-            assert!(rule.contains("stderr"), "{rule}");
+            assert!(!rule.contains("$(("), "{rule}");
             assert!(rule.contains("FASTSH_NO_BUILTIN"), "{rule}");
             assert!(rule.contains("compact: true"), "{rule}");
             assert!(rule.contains("max_output_bytes"), "{rule}");
