@@ -144,8 +144,17 @@ pub struct AgentSpec {
 const MCP_SERVERS_PATH: &[&str] = &["mcpServers"];
 const MCP_NESTED_SERVERS_PATH: &[&str] = &["mcp", "servers"];
 
-/// Canonical registry of all 14 supported coding agents.
-/// Ordering matters: `claude-code` MUST precede `claude-desktop`, and `oh-my-pi` MUST precede `pi`.
+/// Devin's user-level MCP file: `%APPDATA%\devin\mcp_config.json` on Windows,
+/// `~/.config/devin/mcp_config.json` elsewhere.
+const DEVIN_BASE: HomeBase = if cfg!(windows) {
+    HomeBase::AppData
+} else {
+    HomeBase::XdgConfig
+};
+
+/// Canonical registry of all 15 supported coding agents.
+/// Ordering matters: `claude-code` MUST precede `claude-desktop`, `devin` MUST precede `windsurf`,
+/// and `oh-my-pi` MUST precede `pi`.
 pub const AGENTS: &[AgentSpec] = &[
     // 1. Antigravity
     AgentSpec {
@@ -300,7 +309,32 @@ pub const AGENTS: &[AgentSpec] = &[
         rules: &[],
         hook: None,
     },
-    // 5. Windsurf
+    // 5. Devin (Devin Desktop and Devin - Next share the Devin CLI user-level MCP file).
+    //    Ordered before Windsurf so Devin Desktop runtime markers win over Windsurf/Codeium.
+    AgentSpec {
+        id: "devin",
+        display_name: "Devin",
+        default_preset: None,
+        client_matchers: &[ClientMatcher::Contains("devin")],
+        runtime_env_rules: &[RuntimeEnvRule::RuntimePrefix("DEVIN_")],
+        config: AgentConfigSpec {
+            label: "Devin",
+            base: DEVIN_BASE,
+            rel_dir: &["devin"],
+            detect_rel_dir: None,
+            file_name: "mcp_config.json",
+            preferred_alt_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_SERVERS_PATH,
+                shape: JsonServerShape::Standard,
+                ensure_schema_version: None,
+            },
+        },
+        rules: &[],
+        hook: None,
+    },
+    // 6. Windsurf
     AgentSpec {
         id: "windsurf",
         display_name: "Windsurf",
@@ -754,8 +788,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_14_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 14);
+    fn registry_has_15_unique_agents_in_canonical_order() {
+        assert_eq!(AGENTS.len(), 15);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -764,6 +798,7 @@ mod tests {
                 "claude-code",
                 "claude-desktop",
                 "cursor",
+                "devin",
                 "windsurf",
                 "codex",
                 "zcode",
@@ -778,10 +813,10 @@ mod tests {
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 14);
+        assert_eq!(unique_ids.len(), 15);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 14);
+        assert_eq!(unique_names.len(), 15);
     }
 
     #[test]
