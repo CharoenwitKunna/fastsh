@@ -3976,4 +3976,127 @@ mod tests {
         let _ = cwd_root;
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn background_async_jobs_reap_after_foreground_finishes() {
+        let cwd = std::env::temp_dir().to_string_lossy().to_string();
+
+        // 1. Issue #44: external background child (`cmd & echo started`) returns quickly after foreground finishes
+        let r_ext = run_command(
+            r#"cmd /c "ping -n 30 127.0.0.1 >nul" & echo started"#,
+            Some(&cwd),
+            Some(5000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_ext.exit_code, 0, "stderr={}", r_ext.stderr);
+        assert!(!r_ext.timed_out);
+        assert_eq!(r_ext.stdout.trim(), "started");
+        assert!(r_ext.reaped_helpers >= 1, "reaped={}", r_ext.reaped_helpers);
+        assert!(
+            r_ext.hint.as_deref().unwrap_or("").contains("session(action=\"start\")"),
+            "hint={:?}",
+            r_ext.hint
+        );
+        assert!(r_ext.elapsed_ms < 2500, "elapsed={}ms", r_ext.elapsed_ms);
+
+        // 2. Built-in background child (`sleep 30 & echo started`)
+        let r_bi = run_command("sleep 30 & echo started", Some(&cwd), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_bi.exit_code, 0, "stderr={}", r_bi.stderr);
+        assert!(!r_bi.timed_out);
+        assert_eq!(r_bi.stdout.trim(), "started");
+        assert!(r_bi.reaped_helpers >= 1);
+        assert!(r_bi.elapsed_ms < 2000, "elapsed={}ms", r_bi.elapsed_ms);
+
+        // 3. Short parallel jobs finish cleanly inside the 150ms grace with zero reaping or hint
+        let r_par = run_command("echo a & echo b & echo c", Some(&cwd), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_par.exit_code, 0, "stderr={}", r_par.stderr);
+        assert!(!r_par.timed_out);
+        assert_eq!(r_par.reaped_helpers, 0);
+        assert!(r_par.hint.is_none(), "hint={:?}", r_par.hint);
+        let mut lines: Vec<&str> = r_par.stdout.lines().map(|l| l.trim()).collect();
+        lines.sort();
+        assert_eq!(lines, vec!["a", "b", "c"]);
+
+        // 4. Non-zero foreground exits preserve exit code and still reap external background children
+        let r_false = run_command("sleep 30 & false", Some(&cwd), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_false.exit_code, 1);
+        assert!(!r_false.timed_out);
+        assert!(r_false.elapsed_ms < 2000, "elapsed={}ms", r_false.elapsed_ms);
+
+        let r_exit_fast = run_command(
+            r#"cmd /c "ping -n 30 127.0.0.1 >nul" & exit 7"#,
+            Some(&cwd),
+            Some(5000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_exit_fast.exit_code, 7, "stderr={}", r_exit_fast.stderr);
+        assert!(!r_exit_fast.timed_out);
+        assert!(r_exit_fast.elapsed_ms < 2500, "elapsed={}ms", r_exit_fast.elapsed_ms);
+
+        let r_exit = run_command(
+            r#"cmd /c "ping -n 30 127.0.0.1 >nul" & sleep 0.1; exit 7"#,
+            Some(&cwd),
+            Some(5000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_exit.exit_code, 7, "stderr={}", r_exit.stderr);
+        assert!(!r_exit.timed_out);
+        assert!(r_exit.reaped_helpers >= 1, "reaped={}", r_exit.reaped_helpers);
+        assert!(r_exit.elapsed_ms < 2500, "elapsed={}ms", r_exit.elapsed_ms);
+
+        let r_errexit = run_command(
+            r#"set -e; cmd /c "ping -n 30 127.0.0.1 >nul" & sleep 0.1; false; echo never"#,
+            Some(&cwd),
+            Some(5000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_errexit.exit_code, 1, "stderr={}", r_errexit.stderr);
+        assert!(!r_errexit.timed_out);
+        assert!(r_errexit.stdout.trim().is_empty(), "stdout={}", r_errexit.stdout);
+        assert!(r_errexit.reaped_helpers >= 1, "reaped={}", r_errexit.reaped_helpers);
+        assert!(r_errexit.elapsed_ms < 2500, "elapsed={}ms", r_errexit.elapsed_ms);
+
+        // 5. Subshell `(exit 7)` does NOT trigger top-level foreground exit prematurely
+        let r_subexit = run_command("sleep 30 & (exit 7); echo after", Some(&cwd), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_subexit.exit_code, 0, "stderr={}", r_subexit.stderr);
+        assert!(!r_subexit.timed_out);
+        assert_eq!(r_subexit.stdout.trim(), "after");
+        assert!(r_subexit.reaped_helpers >= 1);
+
+        // 6. Trailing `&` with no foreground command and subshell-yielded `&`
+        let r_trail = run_command("sleep 30 &", Some(&cwd), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_trail.exit_code, 0);
+        assert!(!r_trail.timed_out);
+        assert!(r_trail.reaped_helpers >= 1);
+        assert!(r_trail.elapsed_ms < 2000, "elapsed={}ms", r_trail.elapsed_ms);
+
+        let r_sub = run_command("(sleep 30 & echo sub) && echo outer", Some(&cwd), Some(5000))
+            .await
+            .unwrap();
+        assert_eq!(r_sub.exit_code, 0, "stderr={}", r_sub.stderr);
+        assert!(!r_sub.timed_out);
+        assert_eq!(r_sub.stdout.replace("\r\n", "\n").trim(), "sub\nouter");
+        assert!(r_sub.reaped_helpers >= 1);
+
+        // 7. Genuine foreground timeout still reports timed_out=true and exit_code=124
+        let r_to = run_command("sleep 30 & sleep 30", Some(&cwd), Some(300))
+            .await
+            .unwrap();
+        assert_eq!(r_to.exit_code, 124);
+        assert!(r_to.timed_out);
+    }
 }
