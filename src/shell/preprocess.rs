@@ -788,9 +788,9 @@ pub fn preprocess_command(cmd: &str) -> String {
 // Shell Pre-Parse Complexity Guard & POSIX `$(( ... ))` Arithmetic Expansion
 // ============================================================================
 
-pub(super) const MAX_SHELL_NEST_DEPTH: usize = 32;
-pub(super) const MAX_SHELL_BOOL_CHAIN: usize = 128;
-pub(super) const MAX_SHELL_PIPE_CHAIN: usize = 128;
+pub(super) const MAX_SHELL_NEST_DEPTH: usize = 24;
+pub(super) const MAX_SHELL_BOOL_CHAIN: usize = 64;
+pub(super) const MAX_SHELL_PIPE_CHAIN: usize = 64;
 const MAX_ARITH_DEPTH: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

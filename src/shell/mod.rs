@@ -4111,19 +4111,35 @@ mod tests {
             MAX_SHELL_NEST_DEPTH, MAX_SHELL_PIPE_CHAIN,
         };
 
-        // 1. Exact boundaries succeed cleanly even on default debug test stack
+        // 1. Exact boundaries succeed cleanly even on a tight 1 MiB debug stack (wide ARM64 2 MiB margin)
         let ok_and = format!("{}true", "true && ".repeat(MAX_SHELL_BOOL_CHAIN));
-        let r_ok_and = run_command(&ok_and, None, Some(10_000)).await.unwrap();
-        assert_eq!(r_ok_and.exit_code, 0, "stderr={}", r_ok_and.stderr);
-
         let ok_sub = format!(
             "{}echo nested_ok{}",
             "(".repeat(MAX_SHELL_NEST_DEPTH),
             ")".repeat(MAX_SHELL_NEST_DEPTH)
         );
-        let r_ok_sub = run_command(&ok_sub, None, Some(10_000)).await.unwrap();
-        assert_eq!(r_ok_sub.exit_code, 0, "stderr={}", r_ok_sub.stderr);
-        assert_eq!(r_ok_sub.stdout.trim(), "nested_ok");
+        std::thread::Builder::new()
+            .name("shell_tight_stack".into())
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .thread_stack_size(1024 * 1024)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let r_ok_and = run_command(&ok_and, None, Some(10_000)).await.unwrap();
+                    assert_eq!(r_ok_and.exit_code, 0, "stderr={}", r_ok_and.stderr);
+
+                    let r_ok_sub = run_command(&ok_sub, None, Some(10_000)).await.unwrap();
+                    assert_eq!(r_ok_sub.exit_code, 0, "stderr={}", r_ok_sub.stderr);
+                    assert_eq!(r_ok_sub.stdout.trim(), "nested_ok");
+                });
+            })
+            .unwrap()
+            .join()
+            .unwrap();
 
         // 2. Reported issue #50 vectors + unreported sibling vectors reject with `shell parse error`
         let over_and = format!("{}true", "true && ".repeat(MAX_SHELL_BOOL_CHAIN + 1));

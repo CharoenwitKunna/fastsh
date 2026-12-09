@@ -2941,7 +2941,7 @@ impl ShellCommand for AwkCommand {
     }
 }
 
-const MAX_EVAL_DEPTH: usize = 128;
+const MAX_EVAL_DEPTH: usize = 64;
 
 #[derive(Clone, Debug, PartialEq)]
 enum AwkTok {
@@ -4432,6 +4432,91 @@ impl<'a> AwkExprParser<'a> {
         }
     }
 
+    #[inline(never)]
+    fn parse_assign(
+        &mut self,
+        lhs: AwkExpr,
+        lhs_h: usize,
+        op: AwkAssignOp,
+        depth: usize,
+    ) -> Result<(AwkExpr, usize), String> {
+        let target = expr_to_lvalue(lhs)?;
+        let (rhs, rhs_h) = self.parse_expr(1, depth + 1)?;
+        let h = Self::check_height(1 + lhs_h.max(rhs_h))?;
+        Ok((
+            AwkExpr::Assign {
+                target,
+                op,
+                rhs: Box::new(rhs),
+            },
+            h,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_ternary(
+        &mut self,
+        lhs: AwkExpr,
+        lhs_h: usize,
+        depth: usize,
+    ) -> Result<(AwkExpr, usize), String> {
+        let (then_e, then_h) = self.parse_expr(0, depth + 1)?;
+        self.expect_sym(":", "awk: expected ':' in ternary expression")?;
+        let (else_e, else_h) = self.parse_expr(3, depth + 1)?;
+        let h = Self::check_height(1 + lhs_h.max(then_h).max(else_h))?;
+        Ok((
+            AwkExpr::Ternary {
+                cond: Box::new(lhs),
+                then_e: Box::new(then_e),
+                else_e: Box::new(else_e),
+            },
+            h,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_special_infix(
+        &mut self,
+        lhs: AwkExpr,
+        lhs_h: usize,
+        depth: usize,
+    ) -> Result<(AwkExpr, usize), String> {
+        let tok = self
+            .peek()
+            .ok_or_else(|| "awk: unexpected end of expression".to_string())?;
+        match tok {
+            AwkTok::Sym(s) => match s.as_str() {
+                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" => {
+                    let op = match s.as_str() {
+                        "=" => AwkAssignOp::Assign,
+                        "+=" => AwkAssignOp::Add,
+                        "-=" => AwkAssignOp::Sub,
+                        "*=" => AwkAssignOp::Mul,
+                        "/=" => AwkAssignOp::Div,
+                        "%=" => AwkAssignOp::Mod,
+                        _ => AwkAssignOp::Pow,
+                    };
+                    self.pos += 1;
+                    self.parse_assign(lhs, lhs_h, op, depth)
+                }
+                "?" => {
+                    self.pos += 1;
+                    self.parse_ternary(lhs, lhs_h, depth)
+                }
+                other => Err(format!("awk: unexpected token '{other}'")),
+            },
+            AwkTok::Ident(id) if id == "in" => {
+                self.pos += 1;
+                let Some(AwkTok::Ident(arr)) = self.next().cloned() else {
+                    return Err("awk: expected array name after 'in'".into());
+                };
+                let h = Self::check_height(1 + lhs_h)?;
+                Ok((AwkExpr::In { keys: vec![lhs], arr }, h))
+            }
+            _ => Err("awk: unexpected token in expression".into()),
+        }
+    }
+
     fn parse_expr(&mut self, min_bp: u8, depth: usize) -> Result<(AwkExpr, usize), String> {
         if depth > MAX_EVAL_DEPTH {
             return Err("awk: expression nesting exceeds maximum depth".into());
@@ -4482,66 +4567,22 @@ impl<'a> AwkExprParser<'a> {
                 continue;
             }
 
-            match tok {
+            let special_bp: Option<u8> = match tok {
                 AwkTok::Sym(s) => match s.as_str() {
-                    "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" => {
-                        let op = match s.as_str() {
-                            "=" => AwkAssignOp::Assign,
-                            "+=" => AwkAssignOp::Add,
-                            "-=" => AwkAssignOp::Sub,
-                            "*=" => AwkAssignOp::Mul,
-                            "/=" => AwkAssignOp::Div,
-                            "%=" => AwkAssignOp::Mod,
-                            _ => AwkAssignOp::Pow,
-                        };
-                        if 2 < min_bp {
-                            break;
-                        }
-                        self.pos += 1;
-                        let target = expr_to_lvalue(lhs)?;
-                        let (rhs, rhs_h) = self.parse_expr(1, depth + 1)?;
-                        lhs_h = Self::check_height(1 + lhs_h.max(rhs_h))?;
-                        lhs = AwkExpr::Assign {
-                            target,
-                            op,
-                            rhs: Box::new(rhs),
-                        };
-                        continue;
-                    }
-                    "?" => {
-                        if 4 < min_bp {
-                            break;
-                        }
-                        self.pos += 1;
-                        let (then_e, then_h) = self.parse_expr(0, depth + 1)?;
-                        self.expect_sym(":", "awk: expected ':' in ternary expression")?;
-                        let (else_e, else_h) = self.parse_expr(3, depth + 1)?;
-                        lhs_h = Self::check_height(1 + lhs_h.max(then_h).max(else_h))?;
-                        lhs = AwkExpr::Ternary {
-                            cond: Box::new(lhs),
-                            then_e: Box::new(then_e),
-                            else_e: Box::new(else_e),
-                        };
-                        continue;
-                    }
-                    _ => {}
+                    "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "^=" => Some(2),
+                    "?" => Some(4),
+                    _ => None,
                 },
-                AwkTok::Ident(id) if id == "in" => {
-                    if 9 < min_bp {
-                        break;
-                    }
-                    self.pos += 1;
-                    let Some(AwkTok::Ident(arr)) = self.next().cloned() else {
-                        return Err("awk: expected array name after 'in'".into());
-                    };
-                    lhs_h = Self::check_height(1 + lhs_h)?;
-                    lhs = AwkExpr::In {
-                        keys: vec![lhs],
-                        arr,
-                    };
-                    continue;
+                AwkTok::Ident(id) if id == "in" => Some(9),
+                _ => None,
+            };
+            if let Some(l_bp) = special_bp {
+                if l_bp < min_bp {
+                    break;
                 }
-                _ => {}
+                let taken = std::mem::replace(&mut lhs, AwkExpr::Num(0.0));
+                (lhs, lhs_h) = self.parse_special_infix(taken, lhs_h, depth)?;
+                continue;
             }
             break;
         }
@@ -4549,167 +4590,220 @@ impl<'a> AwkExprParser<'a> {
         Ok((lhs, lhs_h))
     }
 
+    #[inline(never)]
+    fn parse_unary(&mut self, op: AwkUnaryOp, depth: usize) -> Result<(AwkExpr, usize), String> {
+        let (expr, h) = self.parse_expr(21, depth + 1)?;
+        Ok((
+            AwkExpr::Unary {
+                op,
+                expr: Box::new(expr),
+            },
+            Self::check_height(1 + h)?,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_pre_inc(&mut self, delta: f64, depth: usize) -> Result<(AwkExpr, usize), String> {
+        let (operand, h) = self.parse_atom(false, depth + 1)?;
+        let target = expr_to_lvalue(operand)?;
+        Ok((AwkExpr::PreInc { target, delta }, Self::check_height(1 + h)?))
+    }
+
     fn parse_prefix(&mut self, depth: usize) -> Result<(AwkExpr, usize), String> {
         if depth > MAX_EVAL_DEPTH {
             return Err("awk: expression nesting exceeds maximum depth".into());
         }
+        let (expr, expr_h) = match self.peek() {
+            Some(AwkTok::Sym(s)) if matches!(s.as_str(), "-" | "+" | "!") => {
+                let op = match s.as_str() {
+                    "-" => AwkUnaryOp::Neg,
+                    "+" => AwkUnaryOp::Pos,
+                    _ => AwkUnaryOp::Not,
+                };
+                self.pos += 1;
+                return self.parse_unary(op, depth);
+            }
+            Some(AwkTok::Sym(s)) if matches!(s.as_str(), "++" | "--") => {
+                let delta = if s == "++" { 1.0 } else { -1.0 };
+                self.pos += 1;
+                return self.parse_pre_inc(delta, depth);
+            }
+            Some(AwkTok::Sym(s)) if s == "(" => {
+                self.pos += 1;
+                self.parse_paren_expr(depth)?
+            }
+            Some(AwkTok::Ident(_)) => {
+                let Some(AwkTok::Ident(name)) = self.next().cloned() else {
+                    unreachable!()
+                };
+                self.parse_ident_atom(name, depth)?
+            }
+            _ => return self.parse_atom(true, depth),
+        };
+        if matches!(self.peek(), Some(AwkTok::Sym(s)) if s == "++" || s == "--") {
+            self.parse_postfix_inc(expr, expr_h)
+        } else {
+            Ok((expr, expr_h))
+        }
+    }
+
+    #[inline(never)]
+    fn parse_paren_expr(&mut self, depth: usize) -> Result<(AwkExpr, usize), String> {
+        if self.eat_sym(")") {
+            return Err("awk: empty '()' in expression".into());
+        }
+        let (first, first_h) = self.parse_expr(0, depth + 1)?;
+        if self.eat_sym(")") {
+            return Ok((first, first_h));
+        }
+        self.parse_paren_tuple_in(first, first_h, depth)
+    }
+
+    #[inline(never)]
+    fn parse_paren_tuple_in(
+        &mut self,
+        first: AwkExpr,
+        first_h: usize,
+        depth: usize,
+    ) -> Result<(AwkExpr, usize), String> {
+        let mut items = vec![first];
+        let mut max_h = first_h;
+        while self.eat_sym(",") {
+            let (item, h) = self.parse_expr(0, depth + 1)?;
+            max_h = max_h.max(h);
+            items.push(item);
+        }
+        self.expect_sym(")", "awk: unmatched '('")?;
+        if matches!(self.peek(), Some(AwkTok::Ident(id)) if id == "in") {
+            self.pos += 1;
+            let Some(AwkTok::Ident(arr)) = self.next().cloned() else {
+                return Err("awk: expected array name after 'in'".into());
+            };
+            Ok((AwkExpr::In { keys: items, arr }, Self::check_height(1 + max_h)?))
+        } else {
+            Err("awk: unexpected ',' inside parentheses".into())
+        }
+    }
+
+    #[inline(never)]
+    fn parse_call_args(&mut self, name: String, depth: usize) -> Result<(AwkExpr, usize), String> {
+        let mut args = Vec::new();
+        let mut max_h = 0usize;
+        if !self.eat_sym(")") {
+            loop {
+                let (arg, h) = self.parse_expr(0, depth + 1)?;
+                max_h = max_h.max(h);
+                args.push(arg);
+                if self.eat_sym(",") {
+                    continue;
+                }
+                self.expect_sym(")", &format!("awk: unmatched '(' in {name}(...)"))?;
+                break;
+            }
+        }
+        let h = if args.is_empty() {
+            1
+        } else {
+            Self::check_height(1 + max_h)?
+        };
+        Ok((AwkExpr::Call { name, args }, h))
+    }
+
+    #[inline(never)]
+    fn parse_subscript_keys(
+        &mut self,
+        name: String,
+        depth: usize,
+    ) -> Result<(AwkExpr, usize), String> {
+        let mut keys = Vec::new();
+        let mut max_h = 0usize;
+        if self.eat_sym("]") {
+            return Err(format!("awk: empty subscript in {name}[]"));
+        }
+        loop {
+            let (k, h) = self.parse_expr(0, depth + 1)?;
+            max_h = max_h.max(h);
+            keys.push(k);
+            if self.eat_sym(",") {
+                continue;
+            }
+            self.expect_sym("]", &format!("awk: unmatched '[' in {name}[...]"))?;
+            break;
+        }
+        Ok((AwkExpr::Index { arr: name, keys }, Self::check_height(1 + max_h)?))
+    }
+
+    #[inline(never)]
+    fn parse_ident_atom(&mut self, name: String, depth: usize) -> Result<(AwkExpr, usize), String> {
+        if matches!(name.as_str(), "in" | "else") {
+            return Err(format!("awk: unexpected keyword '{name}'"));
+        }
+        if self.eat_sym("(") {
+            self.parse_call_args(name, depth)
+        } else if self.eat_sym("[") {
+            self.parse_subscript_keys(name, depth)
+        } else {
+            Ok((AwkExpr::Var(name), 1))
+        }
+    }
+
+    #[inline(never)]
+    fn parse_other_atom(&mut self, depth: usize) -> Result<(AwkExpr, usize), String> {
         let tok = self
             .next()
             .cloned()
             .ok_or_else(|| "awk: unexpected end of expression".to_string())?;
         match tok {
-            AwkTok::Sym(s) if s == "-" => {
-                let (expr, h) = self.parse_expr(21, depth + 1)?;
-                Ok((
-                    AwkExpr::Unary {
-                        op: AwkUnaryOp::Neg,
-                        expr: Box::new(expr),
-                    },
-                    Self::check_height(1 + h)?,
-                ))
+            AwkTok::Num(n) => Ok((AwkExpr::Num(n), 1)),
+            AwkTok::Str(s) => Ok((AwkExpr::Str(s), 1)),
+            AwkTok::Regex(r) => Ok((AwkExpr::Regex(r), 1)),
+            AwkTok::Sym(s) if s == "$" => {
+                let (inner, h) = self.parse_atom(false, depth + 1)?;
+                Ok((AwkExpr::Field(Box::new(inner)), Self::check_height(1 + h)?))
             }
-            AwkTok::Sym(s) if s == "+" => {
-                let (expr, h) = self.parse_expr(21, depth + 1)?;
-                Ok((
-                    AwkExpr::Unary {
-                        op: AwkUnaryOp::Pos,
-                        expr: Box::new(expr),
-                    },
-                    Self::check_height(1 + h)?,
-                ))
-            }
-            AwkTok::Sym(s) if s == "!" => {
-                let (expr, h) = self.parse_expr(21, depth + 1)?;
-                Ok((
-                    AwkExpr::Unary {
-                        op: AwkUnaryOp::Not,
-                        expr: Box::new(expr),
-                    },
-                    Self::check_height(1 + h)?,
-                ))
-            }
-            AwkTok::Sym(s) if s == "++" || s == "--" => {
+            AwkTok::Ident(name) => self.parse_ident_atom(name, depth),
+            AwkTok::Sym(s) => Err(format!("awk: unexpected token '{s}'")),
+            AwkTok::Newline => Err("awk: unexpected newline in expression".into()),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_postfix_inc(
+        &mut self,
+        mut expr: AwkExpr,
+        mut expr_h: usize,
+    ) -> Result<(AwkExpr, usize), String> {
+        while let Some(AwkTok::Sym(s)) = self.peek() {
+            if s == "++" || s == "--" {
                 let delta = if s == "++" { 1.0 } else { -1.0 };
-                let (operand, h) = self.parse_atom(false, depth + 1)?;
-                let target = expr_to_lvalue(operand)?;
-                Ok((AwkExpr::PreInc { target, delta }, Self::check_height(1 + h)?))
-            }
-            other => {
-                let _ = other;
-                self.pos -= 1;
-                self.parse_atom(true, depth)
+                self.pos += 1;
+                let target = expr_to_lvalue(expr)?;
+                expr_h = Self::check_height(1 + expr_h)?;
+                expr = AwkExpr::PostInc { target, delta };
+            } else {
+                break;
             }
         }
+        Ok((expr, expr_h))
     }
 
     fn parse_atom(&mut self, allow_postfix_inc: bool, depth: usize) -> Result<(AwkExpr, usize), String> {
         if depth > MAX_EVAL_DEPTH {
             return Err("awk: expression nesting exceeds maximum depth".into());
         }
-        let tok = self
-            .next()
-            .cloned()
-            .ok_or_else(|| "awk: unexpected end of expression".to_string())?;
-        let (mut expr, mut expr_h) = match tok {
-            AwkTok::Num(n) => (AwkExpr::Num(n), 1),
-            AwkTok::Str(s) => (AwkExpr::Str(s), 1),
-            AwkTok::Regex(r) => (AwkExpr::Regex(r), 1),
-            AwkTok::Sym(s) if s == "$" => {
-                let (inner, h) = self.parse_atom(false, depth + 1)?;
-                (AwkExpr::Field(Box::new(inner)), Self::check_height(1 + h)?)
-            }
-            AwkTok::Sym(s) if s == "(" => {
-                let mut items = Vec::new();
-                let mut max_h = 0usize;
-                if self.eat_sym(")") {
-                    return Err("awk: empty '()' in expression".into());
-                }
-                loop {
-                    let (item, h) = self.parse_expr(0, depth + 1)?;
-                    max_h = max_h.max(h);
-                    items.push(item);
-                    if self.eat_sym(",") {
-                        continue;
-                    }
-                    self.expect_sym(")", "awk: unmatched '('")?;
-                    break;
-                }
-                if items.len() == 1 {
-                    (items.pop().unwrap(), max_h)
-                } else if matches!(self.peek(), Some(AwkTok::Ident(id)) if id == "in") {
-                    self.pos += 1;
-                    let Some(AwkTok::Ident(arr)) = self.next().cloned() else {
-                        return Err("awk: expected array name after 'in'".into());
-                    };
-                    (AwkExpr::In { keys: items, arr }, Self::check_height(1 + max_h)?)
-                } else {
-                    return Err("awk: unexpected ',' inside parentheses".into());
-                }
-            }
-            AwkTok::Ident(name) => {
-                if matches!(name.as_str(), "in" | "else") {
-                    return Err(format!("awk: unexpected keyword '{name}'"));
-                }
-                if self.eat_sym("(") {
-                    let mut args = Vec::new();
-                    let mut max_h = 0usize;
-                    if !self.eat_sym(")") {
-                        loop {
-                            let (arg, h) = self.parse_expr(0, depth + 1)?;
-                            max_h = max_h.max(h);
-                            args.push(arg);
-                            if self.eat_sym(",") {
-                                continue;
-                            }
-                            self.expect_sym(")", &format!("awk: unmatched '(' in {name}(...)"))?;
-                            break;
-                        }
-                    }
-                    let h = if args.is_empty() {
-                        1
-                    } else {
-                        Self::check_height(1 + max_h)?
-                    };
-                    (AwkExpr::Call { name, args }, h)
-                } else if self.eat_sym("[") {
-                    let mut keys = Vec::new();
-                    let mut max_h = 0usize;
-                    if self.eat_sym("]") {
-                        return Err(format!("awk: empty subscript in {name}[]"));
-                    }
-                    loop {
-                        let (k, h) = self.parse_expr(0, depth + 1)?;
-                        max_h = max_h.max(h);
-                        keys.push(k);
-                        if self.eat_sym(",") {
-                            continue;
-                        }
-                        self.expect_sym("]", &format!("awk: unmatched '[' in {name}[...]"))?;
-                        break;
-                    }
-                    (AwkExpr::Index { arr: name, keys }, Self::check_height(1 + max_h)?)
-                } else {
-                    (AwkExpr::Var(name), 1)
-                }
-            }
-            AwkTok::Sym(s) => return Err(format!("awk: unexpected token '{s}'")),
-            AwkTok::Newline => return Err("awk: unexpected newline in expression".into()),
+        let (expr, expr_h) = if self.eat_sym("(") {
+            self.parse_paren_expr(depth)?
+        } else {
+            self.parse_other_atom(depth)?
         };
 
-        if allow_postfix_inc {
-            while let Some(AwkTok::Sym(s)) = self.peek() {
-                if s == "++" || s == "--" {
-                    let delta = if s == "++" { 1.0 } else { -1.0 };
-                    self.pos += 1;
-                    let target = expr_to_lvalue(expr)?;
-                    expr_h = Self::check_height(1 + expr_h)?;
-                    expr = AwkExpr::PostInc { target, delta };
-                } else {
-                    break;
-                }
-            }
+        if allow_postfix_inc
+            && matches!(self.peek(), Some(AwkTok::Sym(s)) if s == "++" || s == "--")
+        {
+            self.parse_postfix_inc(expr, expr_h)
+        } else {
+            Ok((expr, expr_h))
         }
-        Ok((expr, expr_h))
     }
 }
 
@@ -6198,7 +6292,7 @@ mod tests {
     #[tokio::test]
     async fn awk_deep_chains_reject_cleanly_and_drop_iteratively() {
         // 1. Moderate valid chain succeeds
-        let ok_sum = vec!["1"; 65].join("+");
+        let ok_sum = vec!["1"; 33].join("+");
         let r_ok = crate::shell::run_command(
             &format!("awk 'BEGIN {{ print {ok_sum} }}'"),
             None,
@@ -6207,7 +6301,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(r_ok.exit_code, 0, "stderr={}", r_ok.stderr);
-        assert_eq!(r_ok.stdout.trim(), "65");
+        assert_eq!(r_ok.stdout.trim(), "33");
 
         // 2. Reported 25,000 `+` chain + implicit concat + cross-precedence chains fail cleanly
         let plus_25k = format!("BEGIN {{ print {} }}", vec!["1"; 25_001].join("+"));
@@ -6220,8 +6314,8 @@ mod tests {
 
         let cross_prec = format!(
             "BEGIN {{ print {}+{} }}",
-            vec!["1"; 81].join("*"),
-            vec!["1"; 80].join("+")
+            vec!["1"; 41].join("*"),
+            vec!["1"; 40].join("+")
         );
         assert!(parse_awk_program(&cross_prec).is_err());
 
@@ -6242,7 +6336,23 @@ mod tests {
         assert_eq!(r_awk.exit_code, 2, "stderr={}", r_awk.stderr);
         assert!(r_awk.stderr.contains("maximum depth"), "stderr={}", r_awk.stderr);
 
-        // 3. Synthetic 50,000-deep AwkExpr and AwkStmt drop iteratively without stack overflow
+        // 3. Tight-stack guard (512 KiB in debug -> guarantees wide ARM64 2 MiB headroom)
+        std::thread::Builder::new()
+            .name("awk_tight_stack".into())
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let parens = format!("BEGIN {{ print {}1{} }}", "(".repeat(200), ")".repeat(200));
+                assert!(parse_awk_program(&parens).is_err());
+                let negs = format!("BEGIN {{ print {}1 }}", "-".repeat(200));
+                assert!(parse_awk_program(&negs).is_err());
+                let calls = format!("BEGIN {{ print {}1{} }}", "int(".repeat(200), ")".repeat(200));
+                assert!(parse_awk_program(&calls).is_err());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+
+        // 4. Synthetic 50,000-deep AwkExpr and AwkStmt drop iteratively without stack overflow
         let mut deep_expr = AwkExpr::Num(1.0);
         for _ in 0..50_000 {
             deep_expr = AwkExpr::BinOp {
