@@ -2,6 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Read};
+#[cfg(windows)]
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -447,8 +449,16 @@ impl WorkspaceWalk {
             } else {
                 None
             };
+        let content_epoch_before = walk_ticket
+            .as_ref()
+            .map(|(dw, _)| dw.content_epoch.load(Ordering::Acquire))
+            .unwrap_or(0);
         // Only populate the unfiltered `(root, hidden, no_ignore, max_depth)` cache when no glob overrides filter the walk.
         let record_tree = walk_ticket.is_some() && ov.is_none();
+        let root_is_canonical = record_tree
+            && canonicalize_clean(&cfg.roots[0])
+                .is_ok_and(|c| workspace_cache::paths_equal_raw(&cfg.roots[0], &c));
+        let saw_reparse_dir = AtomicBool::new(false);
         let collect_small_bytes = cache_small_bytes && record_tree;
         let mut wb = build_walk(
             cfg.roots,
@@ -526,6 +536,7 @@ impl WorkspaceWalk {
                     shared_errs: errors.clone(),
                 };
                 let visit_ref = &visit;
+                let saw_reparse_ref = &saw_reparse_dir;
                 let base_root_w = base_root.clone();
 
                 Box::new(move |entry| {
@@ -555,6 +566,24 @@ impl WorkspaceWalk {
                     let is_f = ft.map(|t| t.is_file()).unwrap_or(false);
                     let is_d = ft.map(|t| t.is_dir()).unwrap_or(false);
                     let is_l = ft.map(|t| t.is_symlink()).unwrap_or(false);
+                    if record_tree && ((is_d && e.depth() > 0) || is_l) {
+                        let is_reparse = is_l
+                            || e.path_is_symlink()
+                            || e.metadata().is_ok_and(|m| {
+                                #[cfg(windows)]
+                                {
+                                    (m.file_attributes() & 0x0400) != 0
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    let _ = m;
+                                    false
+                                }
+                            });
+                        if is_reparse {
+                            saw_reparse_ref.store(true, Ordering::Relaxed);
+                        }
+                    }
                     let file_name = path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -596,6 +625,21 @@ impl WorkspaceWalk {
                     let preloaded = if collect_small_bytes && is_f {
                         fs::File::open(path).ok().and_then(|mut f| {
                             let m = f.metadata().ok()?;
+                            let is_reparse_file = {
+                                #[cfg(windows)]
+                                {
+                                    (m.file_attributes() & 0x0400) != 0
+                                }
+                                #[cfg(not(windows))]
+                                {
+                                    false
+                                }
+                            };
+                            let can_cache_entry = !is_l
+                                && !e.path_is_symlink()
+                                && !m.file_type().is_symlink()
+                                && !is_reparse_file
+                                && m.is_file();
                             let (sz, mt) = workspace_cache::metadata_sig(&m);
                             if sz <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
                                 let mut bytes = Vec::with_capacity(sz as usize);
@@ -609,24 +653,28 @@ impl WorkspaceWalk {
                                     return None;
                                 }
                                 let arc_bytes = Arc::new(bytes);
-                                let sample = &arc_bytes[..arc_bytes.len().min(8192)];
-                                if workspace_cache::is_binary_sample(sample) {
-                                    wf.local_binaries.push((path.to_path_buf(), sz, mt));
-                                } else if wf.local_bytes_total < 8 * 1024 * 1024 {
-                                    wf.local_bytes_total += arc_bytes.len();
-                                    wf.local_bytes.push((
-                                        path.to_path_buf(),
-                                        sz,
-                                        mt,
-                                        arc_bytes.clone(),
-                                    ));
+                                if can_cache_entry {
+                                    let sample = &arc_bytes[..arc_bytes.len().min(8192)];
+                                    if workspace_cache::is_binary_sample(sample) {
+                                        wf.local_binaries.push((path.to_path_buf(), sz, mt));
+                                    } else if wf.local_bytes_total < 8 * 1024 * 1024 {
+                                        wf.local_bytes_total += arc_bytes.len();
+                                        wf.local_bytes.push((
+                                            path.to_path_buf(),
+                                            sz,
+                                            mt,
+                                            arc_bytes.clone(),
+                                        ));
+                                    }
                                 }
                                 Some(arc_bytes)
                             } else {
-                                let mut probe = [0u8; 8192];
-                                if let Ok(n) = f.read(&mut probe) {
-                                    if workspace_cache::is_binary_sample(&probe[..n]) {
-                                        wf.local_binaries.push((path.to_path_buf(), sz, mt));
+                                if can_cache_entry {
+                                    let mut probe = [0u8; 8192];
+                                    if let Ok(n) = f.read(&mut probe) {
+                                        if workspace_cache::is_binary_sample(&probe[..n]) {
+                                            wf.local_binaries.push((path.to_path_buf(), sz, mt));
+                                        }
                                     }
                                 }
                                 None
@@ -666,7 +714,9 @@ impl WorkspaceWalk {
         let skipped_ignored =
             Self::count_skipped_root(cfg.roots, cfg.hidden, cfg.no_ignore, apply_default_noise);
 
-        if let Some(ticket) = walk_ticket.filter(|_| record_tree && errs.is_empty() && !aborted) {
+        if let Some((dw, tree_epoch)) =
+            walk_ticket.filter(|_| record_tree && errs.is_empty() && !aborted)
+        {
             let tree_vec =
                 std::mem::take(&mut *collected_tree.lock().unwrap_or_else(|e| e.into_inner()));
             cache.put_tree(
@@ -676,16 +726,24 @@ impl WorkspaceWalk {
                 cfg.max_depth,
                 tree_vec,
                 skipped_ignored,
-                Some(ticket),
+                Some((dw.clone(), tree_epoch)),
             );
             if cache_small_bytes {
                 let batch_bytes =
                     std::mem::take(&mut *collected_bytes.lock().unwrap_or_else(|e| e.into_inner()));
-                cache.put_file_bytes_batch(batch_bytes);
                 let batch_bins = std::mem::take(
                     &mut *collected_binaries.lock().unwrap_or_else(|e| e.into_inner()),
                 );
-                cache.put_binary_batch(batch_bins);
+                let epoch_clean = dw.is_active()
+                    && dw.content_epoch.load(Ordering::Acquire) == content_epoch_before;
+                let can_fast_insert = root_is_canonical && !saw_reparse_dir.load(Ordering::Relaxed);
+                if can_fast_insert && epoch_clean {
+                    cache.put_watched_walk_bytes_batch(&dw, content_epoch_before, batch_bytes);
+                    cache.put_watched_walk_binary_batch(&dw, content_epoch_before, batch_bins);
+                } else if !can_fast_insert || batch_bytes.len() <= 64 {
+                    cache.put_file_bytes_batch(batch_bytes);
+                    cache.put_binary_batch(batch_bins);
+                }
             }
         }
         drop(lead_guard);

@@ -541,6 +541,10 @@ pub struct DirWatcher {
 }
 
 impl DirWatcher {
+    pub(crate) fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+
     fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         if let Some(evt) = &self.stop_event {
@@ -724,6 +728,10 @@ fn paths_ci_prefix(candidate: &Path, root: &Path) -> bool {
         return true;
     }
     c.starts_with(&format!("{r}\\"))
+}
+
+pub(crate) fn paths_equal_raw(a: &Path, b: &Path) -> bool {
+    lru_key(a).trim_end_matches('\\') == lru_key(b).trim_end_matches('\\')
 }
 
 pub(crate) fn paths_equal_ci(a: &Path, b: &Path) -> bool {
@@ -1727,6 +1735,99 @@ impl WorkspaceCache {
         }
     }
 
+    /// Zero-syscall bulk insert for files already opened and verified non-reparse during a canonical watched walk.
+    pub(crate) fn put_watched_walk_bytes_batch(
+        &self,
+        dw: &Arc<DirWatcher>,
+        ep_before: u64,
+        items: Vec<(PathBuf, u64, u128, Arc<Vec<u8>>)>,
+    ) {
+        if !self.is_enabled()
+            || items.is_empty()
+            || !dw.active.load(Ordering::Acquire)
+            || dw.content_epoch.load(Ordering::Acquire) != ep_before
+        {
+            return;
+        }
+        type WalkByteShardItem = (String, u64, u128, Arc<Vec<u8>>);
+        let mut by_shard: [Vec<WalkByteShardItem>; CACHE_SHARD_COUNT] =
+            std::array::from_fn(|_| Vec::new());
+        let mut any = false;
+        for (p, size, mtime_ns, bytes) in items {
+            if bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES {
+                continue;
+            }
+            let key = lru_key(&p);
+            let idx = content_shard_index(&key);
+            by_shard[idx].push((key, size, mtime_ns, bytes));
+            any = true;
+        }
+        if !any {
+            return;
+        }
+        for (shard, batch) in self.contents.iter().zip(by_shard) {
+            if batch.is_empty() {
+                continue;
+            }
+            if !dw.active.load(Ordering::Acquire)
+                || dw.content_epoch.load(Ordering::Acquire) != ep_before
+            {
+                return;
+            }
+            let mut lru = shard.lru.write();
+            if !dw.active.load(Ordering::Acquire)
+                || dw.content_epoch.load(Ordering::Acquire) != ep_before
+            {
+                return;
+            }
+            for (key, size, mtime_ns, bytes) in batch {
+                lru.insert(key, size, mtime_ns, dw.id, ep_before, bytes);
+            }
+        }
+    }
+
+    /// Zero-syscall bulk binary negative-cache insert for a verified canonical watched walk.
+    pub(crate) fn put_watched_walk_binary_batch(
+        &self,
+        dw: &Arc<DirWatcher>,
+        ep_before: u64,
+        items: Vec<(PathBuf, u64, u128)>,
+    ) {
+        if !self.is_enabled()
+            || items.is_empty()
+            || !dw.active.load(Ordering::Acquire)
+            || dw.content_epoch.load(Ordering::Acquire) != ep_before
+        {
+            return;
+        }
+        let mut by_shard: [Vec<(String, u64, u128)>; CACHE_SHARD_COUNT] =
+            std::array::from_fn(|_| Vec::new());
+        for (p, size, mtime_ns) in items {
+            let key = lru_key(&p);
+            let idx = content_shard_index(&key);
+            by_shard[idx].push((key, size, mtime_ns));
+        }
+        for (shard, batch) in self.contents.iter().zip(by_shard) {
+            if batch.is_empty() {
+                continue;
+            }
+            if !dw.active.load(Ordering::Acquire)
+                || dw.content_epoch.load(Ordering::Acquire) != ep_before
+            {
+                return;
+            }
+            let mut lru = shard.lru.write();
+            if !dw.active.load(Ordering::Acquire)
+                || dw.content_epoch.load(Ordering::Acquire) != ep_before
+            {
+                return;
+            }
+            for (key, size, mtime_ns) in batch {
+                lru.insert_binary(key, size, mtime_ns, dw.id, ep_before);
+            }
+        }
+    }
+
     pub fn put_binary_batch(&self, items: Vec<(PathBuf, u64, u128)>) {
         if !self.is_enabled() || items.is_empty() {
             return;
@@ -1762,7 +1863,14 @@ impl WorkspaceCache {
                 continue;
             }
             let canon = canonical_key(&p);
-            if is_symlink_or_reparse(&canon) {
+            let Ok(meta) = fs::symlink_metadata(&canon) else {
+                continue;
+            };
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & 0x0400) != 0
+                || !meta.is_file()
+                || metadata_sig(&meta) != (size, mtime_ns)
+            {
                 continue;
             }
             let key = lru_key(&canon);
@@ -1780,16 +1888,6 @@ impl WorkspaceCache {
                 continue;
             };
             let ep_before = dw.content_epoch.load(Ordering::Acquire);
-            let Ok(meta) = fs::symlink_metadata(&canon) else {
-                continue;
-            };
-            if meta.file_type().is_symlink()
-                || (meta.file_attributes() & 0x0400) != 0
-                || !meta.is_file()
-                || metadata_sig(&meta) != (size, mtime_ns)
-            {
-                continue;
-            }
             if !dw.active.load(Ordering::Acquire)
                 || dw.content_epoch.load(Ordering::Acquire) != ep_before
             {
@@ -2879,6 +2977,56 @@ mod tests {
             .args(["/d", "/c", "rmdir"])
             .arg(&link)
             .output();
+        let _ = fs::remove_dir_all(&raw);
+    }
+
+    #[test]
+    fn watched_walk_fast_batch_inserts_and_rejects_stale_epoch() {
+        let raw = std::env::temp_dir().join(format!(
+            "fastsh_wcache_walk_fast_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&raw);
+        fs::create_dir_all(&raw).unwrap();
+        let base = canonical_key(&raw);
+        let f1 = base.join("a.txt");
+        let f2 = base.join("b.bin");
+        fs::write(&f1, b"fast_walk_ok\n").unwrap();
+        fs::write(&f2, b"ELF\x00\x01\x02").unwrap();
+
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let (dw, _) = cache.begin_watched_walk(&base).unwrap();
+        let ep = dw.content_epoch.load(Ordering::Acquire);
+        let (s1, m1) = metadata_sig(&fs::metadata(&f1).unwrap());
+        let (s2, m2) = metadata_sig(&fs::metadata(&f2).unwrap());
+
+        // Stale epoch is rejected cleanly without polluting LRU
+        cache.put_watched_walk_bytes_batch(
+            &dw,
+            ep + 99,
+            vec![(f1.clone(), s1, m1, Arc::new(b"stale\n".to_vec()))],
+        );
+        assert!(cache.probe_raw_watched_bytes(&f1).is_none());
+
+        // Matching epoch inserts text and binary sentinel with zero syscalls
+        cache.put_watched_walk_bytes_batch(
+            &dw,
+            ep,
+            vec![(f1.clone(), s1, m1, Arc::new(b"fast_walk_ok\n".to_vec()))],
+        );
+        cache.put_watched_walk_binary_batch(&dw, ep, vec![(f2.clone(), s2, m2)]);
+
+        assert!(matches!(
+            cache.probe_raw_watched_bytes(&f1),
+            Some(b) if &*b == b"fast_walk_ok\n"
+        ));
+        assert!(matches!(
+            cache.probe_raw_watched_search(&f2, false),
+            Some(SearchReadResult::SkipBinary)
+        ));
+
+        cache.unwatch_root(&base);
+        cache.clear_all();
         let _ = fs::remove_dir_all(&raw);
     }
 }
