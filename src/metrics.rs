@@ -28,8 +28,18 @@ use crate::shell::{BatchJob, BatchOutput, RunOutput};
 const SCHEMA_VERSION: u8 = 1;
 const MAX_LEDGER_BYTES: u64 = 8 * 1024 * 1024;
 const ROTATE_KEEP_LINES: usize = 2_000;
-const HOST_SPILL_CUTOFF_BYTES: u64 = 10_000;
+const AGY_SPILL_CUTOFF_BYTES: u64 = 10_000;
+const DEFAULT_HOST_SPILL_CUTOFF_BYTES: u64 = crate::output::DEFAULT_RUN_MAX_OUTPUT_BYTES as u64;
 const LOOP_WINDOW_MS: u64 = 5 * 60 * 1_000;
+
+fn is_host_spill_risk(client: &str, sent_b: u64) -> bool {
+    let cutoff = if normalize_client(client) == "antigravity" {
+        AGY_SPILL_CUTOFF_BYTES
+    } else {
+        DEFAULT_HOST_SPILL_CUTOFF_BYTES
+    };
+    sent_b > cutoff
+}
 const METRICS_QUEUE_CAPACITY: usize = 256;
 const METRICS_FLUSH_BATCH_LIMIT: usize = 64;
 
@@ -1360,7 +1370,7 @@ pub fn build_run_event(
         web_raw_b,
         sent_b,
         spilled: formatted.spilled,
-        host_spill_risk: sent_b > HOST_SPILL_CUTOFF_BYTES,
+        host_spill_risk: is_host_spill_risk(client, sent_b),
         ms: out.elapsed_ms as u64,
         slowest_ms: out.elapsed_ms as u64,
         slowest_op,
@@ -1478,7 +1488,7 @@ pub fn build_batch_event(
         web_raw_b,
         sent_b,
         spilled: formatted.spilled,
-        host_spill_risk: sent_b > HOST_SPILL_CUTOFF_BYTES,
+        host_spill_risk: is_host_spill_risk(client, sent_b),
         ms: batch.total_elapsed_ms as u64,
         slowest_ms,
         slowest_op,
@@ -1524,7 +1534,7 @@ pub fn build_session_event(
         web_raw_b: 0,
         sent_b,
         spilled: false,
-        host_spill_risk: sent_b > HOST_SPILL_CUTOFF_BYTES,
+        host_spill_risk: is_host_spill_risk(client, sent_b),
         ms: elapsed_ms,
         slowest_ms: elapsed_ms,
         slowest_op: Some(op),
@@ -1932,51 +1942,23 @@ fn detect_alerts(
         }
     }
 
-    // 2. Host inline spill risks (>10,000 B returned, flagging Antigravity cutoff)
-    let agy_risk_count = filtered
+    // 2. Host inline spill risks (>10,000 B for Antigravity; >16,384 B run cap for other hosts)
+    let agy_risks: Vec<&MetricEvent> = filtered
         .iter()
+        .copied()
         .filter(|e| e.host_spill_risk && e.client == "antigravity")
-        .count();
-    let other_risk_count = filtered
+        .collect();
+    if !agy_risks.is_empty() {
+        alerts.push(build_host_spill_alert(&agy_risks, true));
+    }
+
+    let other_risks: Vec<&MetricEvent> = filtered
         .iter()
+        .copied()
         .filter(|e| e.host_spill_risk && e.client != "antigravity")
-        .count();
-    if agy_risk_count > 0 {
-        let sample = filtered
-            .iter()
-            .filter(|e| e.host_spill_risk && e.client == "antigravity")
-            .max_by_key(|e| e.sent_b)
-            .unwrap();
-        let mut params = serde_json::Map::new();
-        params.insert("count".to_string(), serde_json::json!(agy_risk_count));
-        params.insert("max_bytes".to_string(), serde_json::json!(sample.sent_b));
-        params.insert("max_fmt".to_string(), serde_json::json!(fmt_bytes(sample.sent_b)));
-        params.insert("antigravity".to_string(), serde_json::json!(true));
-        alerts.push(DiagnosticAlert {
-            severity: "warn",
-            kind: "host_spill_risk",
-            title: format!("Antigravity >10 KB spill risk ({agy_risk_count}x)"),
-            detail: format!(
-                "Output exceeded 10,000 B (up to {}). Use `run_batch` (8.8 KB cap) or `--query`/`--lines` to avoid host file spills.",
-                fmt_bytes(sample.sent_b)
-            ),
-            client: Some("antigravity".to_string()),
-            project: Some(sample.project.clone()),
-            params,
-        });
-    } else if other_risk_count > 0 {
-        let mut params = serde_json::Map::new();
-        params.insert("count".to_string(), serde_json::json!(other_risk_count));
-        params.insert("antigravity".to_string(), serde_json::json!(false));
-        alerts.push(DiagnosticAlert {
-            severity: "warn",
-            kind: "host_spill_risk",
-            title: format!("Large >10 KB payloads ({other_risk_count}x)"),
-            detail: "Payloads over 10,000 B can trigger host context spills. Pass tighter `max_output_bytes` or `fetch --query`.".to_string(),
-            client: None,
-            project: None,
-            params,
-        });
+        .collect();
+    if !other_risks.is_empty() {
+        alerts.push(build_host_spill_alert(&other_risks, false));
     }
 
     // 3. External fallback drag (>35% external spawns with >= 10 commands)
@@ -2049,6 +2031,124 @@ pub fn fmt_bytes(b: u64) -> String {
     }
 }
 
+fn build_host_spill_alert(risks: &[&MetricEvent], is_antigravity: bool) -> DiagnosticAlert {
+    let sample = risks.iter().copied().max_by_key(|e| e.sent_b).unwrap();
+    let count = risks.len();
+    let mut op_stats: HashMap<&str, (u64, u64)> = HashMap::new();
+    let mut distinct_clients: Vec<&str> = Vec::new();
+    for ev in risks {
+        if !is_antigravity && !distinct_clients.contains(&ev.client.as_str()) {
+            distinct_clients.push(ev.client.as_str());
+        }
+        let mut recorded_any = false;
+        for op in &ev.ops {
+            let entry = op_stats.entry(op.as_str()).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.max(ev.sent_b);
+            recorded_any = true;
+        }
+        if !recorded_any {
+            let fallback_op = ev.slowest_op.as_deref().unwrap_or(ev.tool.as_str());
+            let entry = op_stats.entry(fallback_op).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 = entry.1.max(ev.sent_b);
+        }
+    }
+
+    let mut ranked_ops: Vec<(&str, u64, u64)> = op_stats
+        .into_iter()
+        .map(|(op, (cnt, max_b))| (op, cnt, max_b))
+        .collect();
+    ranked_ops.sort_by(|a, b| {
+        b.2.cmp(&a.2)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.0.cmp(b.0))
+    });
+    ranked_ops.truncate(3);
+
+    let top_op = ranked_ops
+        .first()
+        .map(|(op, _, _)| (*op).to_string())
+        .unwrap_or_else(|| "mcp".to_string());
+    let top_ops_fmt = if ranked_ops.is_empty() {
+        top_op.clone()
+    } else {
+        ranked_ops
+            .iter()
+            .map(|(op, _, max_b)| format!("{op} ({})", fmt_bytes(*max_b)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let top_ops_json: Vec<serde_json::Value> = ranked_ops
+        .iter()
+        .map(|(op, cnt, max_b)| {
+            serde_json::json!({
+                "op": op,
+                "count": cnt,
+                "max_bytes": max_b,
+            })
+        })
+        .collect();
+
+    let cutoff_bytes = if is_antigravity {
+        AGY_SPILL_CUTOFF_BYTES
+    } else {
+        DEFAULT_HOST_SPILL_CUTOFF_BYTES
+    };
+    let max_fmt = fmt_bytes(sample.sent_b);
+
+    let mut params = serde_json::Map::new();
+    params.insert("count".to_string(), serde_json::json!(count));
+    params.insert("max_bytes".to_string(), serde_json::json!(sample.sent_b));
+    params.insert("max_fmt".to_string(), serde_json::json!(max_fmt));
+    params.insert("cutoff_bytes".to_string(), serde_json::json!(cutoff_bytes));
+    params.insert("antigravity".to_string(), serde_json::json!(is_antigravity));
+    params.insert("project".to_string(), serde_json::json!(sample.project));
+    params.insert("top_op".to_string(), serde_json::json!(top_op));
+    params.insert("top_ops".to_string(), serde_json::Value::Array(top_ops_json));
+    params.insert("top_ops_fmt".to_string(), serde_json::json!(top_ops_fmt));
+    if !is_antigravity {
+        params.insert("client".to_string(), serde_json::json!(sample.client));
+        params.insert("clients".to_string(), serde_json::json!(distinct_clients));
+    }
+
+    if is_antigravity {
+        DiagnosticAlert {
+            severity: "warn",
+            kind: "host_spill_risk",
+            title: format!("Antigravity >10 KB spill risk ({count}x)"),
+            detail: format!(
+                "Output exceeded 10,000 B (up to {} in {}; ops: {}). Use `run_batch` (8.8 KB cap) or `--query`/`--lines` to avoid host file spills.",
+                max_fmt, sample.project, top_ops_fmt
+            ),
+            client: Some("antigravity".to_string()),
+            project: Some(sample.project.clone()),
+            params,
+        }
+    } else {
+        let client_opt = if distinct_clients.len() == 1 {
+            Some(sample.client.clone())
+        } else {
+            None
+        };
+        DiagnosticAlert {
+            severity: "warn",
+            kind: "host_spill_risk",
+            title: format!("Large >16 KB payloads ({count}x)"),
+            detail: format!(
+                "Output exceeded 16 KB (up to {} in {}, {}; ops: {}). Pass `compact: true`, tighter `max_output_bytes`, or narrow with `outline --match`, `slice`, or `fetch --query`.",
+                max_fmt,
+                sample.project,
+                client_display_name(&sample.client),
+                top_ops_fmt
+            ),
+            client: client_opt,
+            project: Some(sample.project.clone()),
+            params,
+        }
+    }
+}
+
 pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
     let mut out = String::new();
     out.push_str(&format!(
@@ -2086,7 +2186,7 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
         ));
         if t.reaped_helpers > 0 || t.spills > 0 || t.host_spill_risks > 0 || t.failed_jobs > 0 {
             out.push_str(&format!(
-                "Safety & Health [MEASURED]:  {} failed · {} reaped orphans · {} fastsh spills · {} >10KB payloads\n",
+                "Safety & Health [MEASURED]:  {} failed · {} reaped orphans · {} fastsh spills · {} oversized payloads\n",
                 t.failed_jobs, t.reaped_helpers, t.spills, t.host_spill_risks
             ));
         }
@@ -2973,5 +3073,109 @@ mod tests {
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&lock_path);
+    }
+
+    #[test]
+    fn non_agy_clients_do_not_trigger_spill_risk_under_16kb_and_emit_independent_actionable_alerts() {
+        let now = now_unix_ms();
+
+        // 1. Non-Antigravity clients stay clear up to the 16,384 B run cap when unspilled
+        let ok_cc_out = mk_run_out(&"x".repeat(12_500), false, 0, 0, 0);
+        let ok_cc_fmt = FormattedOutput {
+            text: "x".repeat(12_500),
+            raw_bytes: 12_500,
+            sent_bytes: 12_500,
+            spilled: false,
+        };
+        let mut ok_cc = build_run_event("claude-code", "run", "cat mid.txt", Some("F:\\w\\projA"), &ok_cc_out, &ok_cc_fmt);
+        ok_cc.ts = now - 5_000;
+
+        let ok_pi_out = mk_run_out(&"x".repeat(16_384), false, 0, 0, 0);
+        let ok_pi_fmt = FormattedOutput {
+            text: "x".repeat(16_384),
+            raw_bytes: 16_384,
+            sent_bytes: 16_384,
+            spilled: false,
+        };
+        let mut ok_pi = build_run_event("pi", "run", "rg foo", Some("F:\\w\\projA"), &ok_pi_out, &ok_pi_fmt);
+        ok_pi.ts = now - 4_000;
+
+        assert!(!ok_cc.host_spill_risk);
+        assert!(!ok_pi.host_spill_risk);
+        let clear_snap = aggregate(&[ok_cc, ok_pi], TimeWindow::H24, None, None, Vec::new(), now);
+        assert_eq!(clear_snap.totals.host_spill_risks, 0);
+        assert!(!clear_snap.alerts.iter().any(|a| a.kind == "host_spill_risk"));
+
+        // 2. When both Antigravity (>10 KB) and non-Antigravity (>16 KB) emit oversized outputs,
+        //    BOTH emit independent alerts carrying project, max_bytes, and ranked offending ops
+        let mut agy_ev = build_run_event(
+            "antigravity",
+            "run",
+            "fetch https://example.com",
+            Some("F:\\w\\projAgy"),
+            &mk_run_out(&"a".repeat(11_500), false, 0, 0, 0),
+            &FormattedOutput {
+                text: "a".repeat(11_500),
+                raw_bytes: 11_500,
+                sent_bytes: 11_500,
+                spilled: false,
+            },
+        );
+        agy_ev.ts = now - 3_000;
+
+        let mut big_cc = build_run_event(
+            "claude-code",
+            "run",
+            "cat huge.log",
+            Some("F:\\w\\projX"),
+            &mk_run_out(&"b".repeat(24_000), false, 0, 0, 0),
+            &FormattedOutput {
+                text: "b".repeat(24_000),
+                raw_bytes: 24_000,
+                sent_bytes: 24_000,
+                spilled: false,
+            },
+        );
+        big_cc.ts = now - 2_000;
+
+        let mut big_pi = build_run_event(
+            "pi",
+            "run",
+            "rg bigpat",
+            Some("F:\\w\\projY"),
+            &mk_run_out(&"c".repeat(19_000), false, 0, 0, 0),
+            &FormattedOutput {
+                text: "c".repeat(19_000),
+                raw_bytes: 19_000,
+                sent_bytes: 19_000,
+                spilled: false,
+            },
+        );
+        big_pi.ts = now - 1_000;
+
+        assert!(agy_ev.host_spill_risk);
+        assert!(big_cc.host_spill_risk);
+        assert!(big_pi.host_spill_risk);
+
+        let snap = aggregate(&[agy_ev, big_cc, big_pi], TimeWindow::H24, None, None, Vec::new(), now);
+        let spill_alerts: Vec<&DiagnosticAlert> = snap
+            .alerts
+            .iter()
+            .filter(|a| a.kind == "host_spill_risk")
+            .collect();
+        assert_eq!(spill_alerts.len(), 2, "expected independent agy + non-agy alerts");
+
+        let other = spill_alerts
+            .iter()
+            .find(|a| a.params.get("antigravity").and_then(|v| v.as_bool()) == Some(false))
+            .unwrap();
+        assert_eq!(other.params.get("count").and_then(|v| v.as_u64()), Some(2));
+        assert_eq!(other.params.get("max_bytes").and_then(|v| v.as_u64()), Some(24_000));
+        assert_eq!(other.params.get("top_op").and_then(|v| v.as_str()), Some("cat"));
+        assert_eq!(other.project.as_deref(), Some("projX"));
+        assert!(other.title.contains(">16 KB"), "{}", other.title);
+        assert!(other.detail.contains("projX"), "{}", other.detail);
+        assert!(other.detail.contains("cat"), "{}", other.detail);
+        assert!(other.detail.contains("rg"), "{}", other.detail);
     }
 }

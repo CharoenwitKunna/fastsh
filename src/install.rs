@@ -351,6 +351,9 @@ fn render_rule_content(
     out.push_str(
         "- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.\n",
     );
+    out.push_str(
+        "- Keep payloads under context budgets: pass `compact: true` for builds/tests/logs/diffs, set explicit `max_output_bytes` (e.g. `4000`–`8000`) on large reads, and narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts`.\n",
+    );
     out.push_str(&format!(
         "- Background servers/REPLs: {session_name}, then `read`, `write`, `kill`.\n"
     ));
@@ -4628,6 +4631,8 @@ model:
             assert!(rule.contains("$(("), "{rule}");
             assert!(rule.contains("stderr"), "{rule}");
             assert!(rule.contains("FASTSH_NO_BUILTIN"), "{rule}");
+            assert!(rule.contains("compact: true"), "{rule}");
+            assert!(rule.contains("max_output_bytes"), "{rule}");
         }
         assert!(agy_no_hooks.contains("trigger: always_on"));
 
