@@ -16,7 +16,7 @@ mod ui;
 mod web;
 mod workspace_cache;
 
-use std::io::Read;
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
@@ -50,6 +50,9 @@ enum Commands {
         /// Timeout in milliseconds
         #[arg(long)]
         timeout_ms: Option<u64>,
+        /// Suppress the timing footnote (also honors FASTSH_QUIET=1)
+        #[arg(short = 'q', long)]
+        quiet: bool,
     },
     /// Run multiple independent commands in parallel across CPU threads
     Batch {
@@ -600,6 +603,38 @@ fn main() -> anyhow::Result<()> {
     res
 }
 
+fn env_flag_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+}
+
+fn write_cli_run_output(
+    out: &shell::RunOutput,
+    suppress_footer: bool,
+    stdout_is_tty: bool,
+    stderr_is_tty: bool,
+    stdout: &mut impl Write,
+    stderr: &mut impl Write,
+) -> std::io::Result<()> {
+    if !out.stdout.is_empty() {
+        stdout.write_all(out.stdout.as_bytes())?;
+    }
+    stdout.flush()?;
+
+    if !out.stderr.is_empty() {
+        stderr.write_all(out.stderr.as_bytes())?;
+    }
+    if !suppress_footer && stdout_is_tty && stderr_is_tty {
+        if !out.stderr.is_empty() && !out.stderr.ends_with('\n') {
+            stderr.write_all(b"\n")?;
+        }
+        writeln!(stderr, "{}", out.timing_footer())?;
+    }
+    stderr.flush()?;
+    Ok(())
+}
+
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let Some(cmd) = cli.command else {
         use clap::CommandFactory;
@@ -613,14 +648,33 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             cmd,
             cwd,
             timeout_ms,
+            quiet,
         } => {
             let resolved_root = resolve_cli_root(None)?;
-            let out = shell::run_command_with_root(&cmd, cwd.as_deref(), timeout_ms, resolved_root.as_deref()).await?;
-            let formatted_text = out.format_output();
+            let out = shell::run_cli_command_with_root(
+                &cmd,
+                cwd.as_deref(),
+                timeout_ms,
+                resolved_root.as_deref(),
+            )
+            .await?;
+            let mut stdout = std::io::stdout();
+            let mut stderr = std::io::stderr();
+            let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
+            write_cli_run_output(
+                &out,
+                suppress_footer,
+                stdout.is_terminal(),
+                stderr.is_terminal(),
+                &mut stdout,
+                &mut stderr,
+            )?;
+
+            let raw_bytes = out.stdout.len() + out.stderr.len();
             let measured = output::FormattedOutput {
-                text: formatted_text.clone(),
-                raw_bytes: out.stdout.len() + out.stderr.len(),
-                sent_bytes: formatted_text.len(),
+                text: String::new(),
+                raw_bytes,
+                sent_bytes: raw_bytes,
                 spilled: false,
             };
             metrics::record_event(&metrics::build_run_event(
@@ -631,7 +685,6 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 &out,
                 &measured,
             ));
-            println!("{formatted_text}");
             if out.exit_code != 0 {
                 std::process::exit(out.exit_code);
             }
@@ -889,5 +942,51 @@ mod tests {
         drop(w);
         drop(reader);
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn cli_run_output_never_writes_footnote_to_stdout_and_gates_stderr_on_tty_and_quiet() {
+        let out = shell::RunOutput {
+            stdout: "hello\n".to_string(),
+            stderr: "warn".to_string(),
+            exit_code: 0,
+            elapsed_ms: 2,
+            elapsed_us: 2000,
+            used_builtin: true,
+            used_external: false,
+            reaped_helpers: 0,
+            timed_out: false,
+            web_tag: None,
+            hint: None,
+            source_ref: None,
+            web_raw_bytes: 0,
+            web_hits: 0,
+            web_cached_hits: 0,
+        };
+
+        // 1. Redirected stdout (`stdout_is_tty = false`): clean stdout, no footnote on either stream
+        let (mut so, mut se) = (Vec::new(), Vec::new());
+        write_cli_run_output(&out, false, false, true, &mut so, &mut se).unwrap();
+        assert_eq!(String::from_utf8(so).unwrap(), "hello\n");
+        assert_eq!(String::from_utf8(se).unwrap(), "warn");
+
+        // 2. Redirected stderr (`stderr_is_tty = false`): clean stdout & stderr
+        let (mut so, mut se) = (Vec::new(), Vec::new());
+        write_cli_run_output(&out, false, true, false, &mut so, &mut se).unwrap();
+        assert_eq!(String::from_utf8(so).unwrap(), "hello\n");
+        assert_eq!(String::from_utf8(se).unwrap(), "warn");
+
+        // 3. Interactive TTY (`stdout_is_tty && stderr_is_tty && !quiet`): footnote goes ONLY to stderr
+        let (mut so, mut se) = (Vec::new(), Vec::new());
+        write_cli_run_output(&out, false, true, true, &mut so, &mut se).unwrap();
+        assert_eq!(String::from_utf8(so).unwrap(), "hello\n");
+        let se_str = String::from_utf8(se).unwrap();
+        assert!(se_str.starts_with("warn\n[2ms · built-in]"), "{se_str}");
+
+        // 4. Explicit `--quiet`: suppresses footnote even on interactive TTY
+        let (mut so, mut se) = (Vec::new(), Vec::new());
+        write_cli_run_output(&out, true, true, true, &mut so, &mut se).unwrap();
+        assert_eq!(String::from_utf8(so).unwrap(), "hello\n");
+        assert_eq!(String::from_utf8(se).unwrap(), "warn");
     }
 }

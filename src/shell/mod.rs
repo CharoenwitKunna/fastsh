@@ -14,7 +14,9 @@ pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
 pub use batch::run_batch_with_opts;
 pub(crate) use exec::{dispatch_subcommand, lookup_env_ci};
-pub use exec::{is_builtin_name, run_command, run_command_with_root, run_command_with_root_cancel};
+#[allow(unused_imports)]
+pub use exec::run_command_with_root;
+pub use exec::{is_builtin_name, run_cli_command_with_root, run_command, run_command_with_root_cancel};
 pub(crate) use fence::{check_path_within_root_access, ExecCtx, PathAccess};
 #[allow(unused_imports)]
 pub(crate) use fence::resolve_arg_path;
@@ -78,6 +80,7 @@ pub struct ExecStats {
     pub timed_out: AtomicBool,
     pub abort_flag: AtomicBool,
     pub(crate) arith_failed: AtomicBool,
+    pub(crate) ephemeral: bool,
     pub web_tag: Mutex<Option<String>>,
     pub hint: Mutex<Option<String>>,
     pub source_ref: Mutex<Option<SourceRef>>,
@@ -3215,5 +3218,111 @@ mod tests {
         let e_lit_flag = run_command("echo -z foo", None, None).await.unwrap();
         assert_eq!(e_lit_flag.exit_code, 0, "stderr={}", e_lit_flag.stderr);
         assert_eq!(e_lit_flag.stdout, "-z foo\n");
+    }
+
+    #[tokio::test]
+    async fn rg_no_messages_and_unsupported_flag_fallback_and_safety_fences() {
+        let base = std::env::temp_dir().join(format!("fastsh_rg_fallback_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let bin_dir = base.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(base.join("sample.txt"), "hello world\nhello again\n").unwrap();
+        fs::write(
+            bin_dir.join("rg.cmd"),
+            "@echo off\r\necho external_rg_fallback %*\r\n",
+        )
+        .unwrap();
+        fs::write(
+            bin_dir.join("sort.cmd"),
+            "@echo off\r\necho external_sort_fallback %*\r\n",
+        )
+        .unwrap();
+
+        let cwd = base.to_string_lossy().into_owned();
+        let path_prefix = format!(
+            "{};{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+
+        // 1. `rg --no-messages` runs natively in-process, suppresses open/read errors on stderr, keeps exit code 2
+        let r_nomsg = run_command(
+            "rg -c --no-messages hello sample.txt missing_file.txt",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_nomsg.exit_code, 2, "stderr: {}", r_nomsg.stderr);
+        assert!(r_nomsg.stderr.is_empty(), "expected suppressed stderr, got: {}", r_nomsg.stderr);
+        assert!(r_nomsg.stdout.contains("sample.txt:2"), "{}", r_nomsg.stdout);
+        assert!(!r_nomsg.used_external);
+
+        // 2. Unsupported flag in pipeline falls back cleanly to external `rg.cmd` and notes fallback on stderr
+        let r_pipe = run_command(
+            &format!("PATH=\"{path_prefix}\" rg --pcre2 hello sample.txt | wc -l"),
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_pipe.exit_code, 0, "stderr: {}", r_pipe.stderr);
+        assert_eq!(r_pipe.stdout.trim(), "1");
+        assert!(r_pipe.used_external);
+        assert!(
+            r_pipe.stderr.contains("falling back to external 'rg'"),
+            "stderr: {}",
+            r_pipe.stderr
+        );
+
+        // 3. Piped stdin + unsupported flag hands stdin unconsumed to external fallback
+        let r_stdin_fb = run_command(
+            &format!("echo hi_there | PATH=\"{path_prefix}\" rg --pcre2 hi"),
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_stdin_fb.exit_code, 0, "stderr: {}", r_stdin_fb.stderr);
+        assert!(r_stdin_fb.stdout.contains("external_rg_fallback --pcre2 hi"), "{}", r_stdin_fb.stdout);
+
+        // 4. With `--root` active, unsupported flag MUST NOT bypass `--root` fence to external binary
+        let r_fenced = run_command_with_root(
+            "rg --pcre2 hello sample.txt",
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_fenced.exit_code, 2);
+        assert!(!r_fenced.used_external);
+        assert!(r_fenced.stderr.contains("unsupported flag '--pcre2'"), "{}", r_fenced.stderr);
+
+        // 5. Missing external binary (`PATH=""`) preserves clear exit 2 unsupported flag error
+        let r_no_path = run_command("PATH=\"\" rg --pcre2 hello sample.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_no_path.exit_code, 2);
+        assert!(r_no_path.stderr.contains("unsupported flag '--pcre2'"), "{}", r_no_path.stderr);
+
+        // 6. Direct Windows System32 trap (`sort --gnu-only-flag` with no Git sort on PATH) never spawns System32\sort.exe
+        assert!(exec::is_windows_inbox_trap(std::path::Path::new(
+            r"C:\Windows\System32\sort.exe"
+        )));
+        assert!(exec::is_windows_inbox_trap(std::path::Path::new(
+            r"C:\Windows\SysWOW64\find.exe"
+        )));
+        assert!(!exec::is_windows_inbox_trap(&bin_dir.join("sort.cmd")));
+
+        // 7. Ephemeral CLI runner (`run_cli_command_with_root`) succeeds cleanly on single-shot rg without leaving watched root
+        workspace_cache::global().unwatch_root(&base);
+        let r_cli = run_cli_command_with_root("rg -c hello sample.txt", Some(&cwd), None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_cli.exit_code, 0);
+        assert_eq!(r_cli.stdout.trim(), "2");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

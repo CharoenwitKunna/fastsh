@@ -47,7 +47,7 @@ impl ShellCommand for JqCommand {
     }
 }
 
-const JQ_SPECS: &[FlagSpec] = &[
+pub(crate) const JQ_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("raw_output", Some('r'), Some("raw-output")),
     FlagSpec::flag("compact_output", Some('c'), Some("compact-output")),
     FlagSpec::flag("null_input", Some('n'), Some("null-input")),

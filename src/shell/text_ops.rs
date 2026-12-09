@@ -21,7 +21,7 @@ use super::fs_ops::{arg_strings, read_text_inputs};
 // Built-in: `sort`
 // ============================================================================
 
-const SORT_FLAGS: &[FlagSpec] = &[
+pub(super) const SORT_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("reverse", Some('r'), Some("reverse")),
     FlagSpec::flag("numeric", Some('n'), Some("numeric-sort")),
     FlagSpec::flag("human", Some('h'), Some("human-numeric-sort")),
@@ -493,7 +493,7 @@ pub(super) fn run_sort_sync(
 // Built-in: `uniq`
 // ============================================================================
 
-const UNIQ_FLAGS: &[FlagSpec] = &[
+pub(super) const UNIQ_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("count", Some('c'), Some("count")),
     FlagSpec::flag("repeated", Some('d'), Some("repeated")),
     FlagSpec::flag("unique", Some('u'), Some("unique")),
@@ -611,7 +611,7 @@ pub(super) fn run_uniq_sync(
 // Built-in: `sed` (line/range print, deletion, regex s/// substitution)
 // ============================================================================
 
-const SED_FLAGS: &[FlagSpec] = &[
+pub(super) const SED_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("quiet", Some('n'), Some("quiet")).with_aliases(&["silent"]),
     FlagSpec::flag("extended", Some('E'), Some("regexp-extended")),
     FlagSpec::flag("extended", Some('r'), None),
@@ -1150,7 +1150,7 @@ pub(super) fn run_sed_sync(
 // Built-in: `diff` (Myers linear-space unified diff)
 // ============================================================================
 
-const DIFF_FLAGS: &[FlagSpec] = &[
+pub(super) const DIFF_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("unified", Some('u'), Some("unified")),
     FlagSpec::flag("new_file", Some('N'), Some("new-file")),
     FlagSpec::flag("brief", Some('q'), Some("brief")),

@@ -1038,8 +1038,119 @@ struct OptOutBuiltinCommand {
     deadline: Option<Instant>,
 }
 
+fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<String> {
+    let (specs, opts): (&[FlagSpec], ParseOptions) = match name {
+        "rg" => (super::search::RG_FLAGS, ParseOptions::default()),
+        "grep" => (super::search::GREP_FLAGS, ParseOptions::default()),
+        "fd" => (super::search::FD_FLAGS, ParseOptions::default()),
+        "ls" => (super::fs_ops::LS_FLAGS, ParseOptions::default()),
+        "cat" => (super::fs_ops::CAT_FLAGS, ParseOptions::default()),
+        "head" | "tail" => (
+            super::fs_ops::HEAD_TAIL_FLAGS,
+            ParseOptions {
+                allow_dash_number: true,
+                ..Default::default()
+            },
+        ),
+        "wc" => (super::fs_ops::WC_FLAGS, ParseOptions::default()),
+        "sort" => (super::text_ops::SORT_FLAGS, ParseOptions::default()),
+        "uniq" => (super::text_ops::UNIQ_FLAGS, ParseOptions::default()),
+        "sed" => (super::text_ops::SED_FLAGS, ParseOptions::default()),
+        "diff" => (super::text_ops::DIFF_FLAGS, ParseOptions::default()),
+        "cut" => (crate::builtins_text::CUT_SPECS, ParseOptions::default()),
+        "tr" => (crate::builtins_text::TR_SPECS, ParseOptions::default()),
+        "nl" => (crate::builtins_text::NL_SPECS, ParseOptions::default()),
+        "stat" => (crate::builtins_text::STAT_SPECS, ParseOptions::default()),
+        "du" => (crate::builtins_text::DU_SPECS, ParseOptions::default()),
+        "basename" | "dirname" | "realpath" => {
+            (crate::builtins_text::PATH_UTIL_SPECS, ParseOptions::default())
+        }
+        "awk" => (
+            crate::builtins_text::AWK_SPECS,
+            ParseOptions {
+                stop_at_first_positional: true,
+                ..Default::default()
+            },
+        ),
+        "xargs" => (
+            crate::builtins_text::XARGS_SPECS,
+            ParseOptions {
+                stop_at_first_positional: true,
+                ..Default::default()
+            },
+        ),
+        "jq" => (crate::builtins_code::JQ_SPECS, ParseOptions::default()),
+        "iconv" => (crate::encoding::ICONV_SPECS, ParseOptions::default()),
+        _ => return None,
+    };
+    match PosixArgParser::parse(name, specs, args, opts) {
+        Err(msg) if msg.contains("unsupported flag") => Some(msg),
+        _ => None,
+    }
+}
+
+fn is_unsupported_flag_fallback_allowed(name: &str, ctx: &ExecCtx) -> bool {
+    ctx.root.is_none()
+        && matches!(
+            name,
+            "rg" | "grep"
+                | "fd"
+                | "find"
+                | "ls"
+                | "cat"
+                | "head"
+                | "tail"
+                | "wc"
+                | "sort"
+                | "uniq"
+                | "sed"
+                | "diff"
+                | "cut"
+                | "tr"
+                | "xargs"
+                | "nl"
+                | "stat"
+                | "du"
+                | "basename"
+                | "dirname"
+                | "realpath"
+                | "awk"
+                | "jq"
+                | "iconv"
+        )
+}
+
+pub(super) fn is_windows_inbox_trap(exe: &Path) -> bool {
+    let lower = exe.to_string_lossy().to_ascii_lowercase().replace('/', "\\");
+    lower.contains("\\windows\\system32\\") || lower.contains("\\windows\\syswow64\\")
+}
+
+fn resolve_safe_external_fallback(
+    name: &str,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+) -> Option<PathBuf> {
+    if !is_unsupported_flag_fallback_allowed(name, ctx) {
+        return None;
+    }
+    let exe = runner_win::resolve_executable(OsStr::new(name), cwd, env).ok()?;
+    if is_windows_inbox_trap(&exe) {
+        return None;
+    }
+    if let Ok(self_exe) = std::env::current_exe() {
+        if exe
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&self_exe.to_string_lossy())
+        {
+            return None;
+        }
+    }
+    Some(exe)
+}
+
 impl ShellCommand for OptOutBuiltinCommand {
-    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         if is_builtin_opted_out_state(self.spec, &context.state) {
             ExternalWinCommand {
                 command_name: self.spec.name.to_string(),
@@ -1048,6 +1159,28 @@ impl ShellCommand for OptOutBuiltinCommand {
             }
             .execute(context)
         } else {
+            let arg_strs = arg_strings(&context.args);
+            if let Some(reason) = check_unsupported_flag_for_fallback(self.spec.name, &arg_strs) {
+                if resolve_safe_external_fallback(
+                    self.spec.name,
+                    context.state.cwd(),
+                    context.state.env_vars(),
+                    &self.ctx,
+                )
+                .is_some()
+                {
+                    let _ = context.stderr.write_line(&format!(
+                        "[fastsh: {reason} — falling back to external '{}']",
+                        self.spec.name
+                    ));
+                    return ExternalWinCommand {
+                        command_name: self.spec.name.to_string(),
+                        ctx: self.ctx.clone(),
+                        deadline: self.deadline,
+                    }
+                    .execute(context);
+                }
+            }
             self.builtin.execute(context)
         }
     }
@@ -1919,6 +2052,26 @@ pub async fn run_command_with_root(
     run_command_with_root_cancel(cmd, cwd, timeout_ms, root, None).await
 }
 
+/// Runs a single CLI command string, skipping dead cache/watcher setup on direct one-shot built-ins.
+pub async fn run_cli_command_with_root(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    root: Option<&Path>,
+) -> anyhow::Result<RunOutput> {
+    run_command_with_root_env_and_files_cancel_opts(
+        cmd,
+        cwd,
+        timeout_ms,
+        root,
+        None,
+        Vec::new(),
+        None,
+        true,
+    )
+    .await
+}
+
 /// Runs a single command string with optional `--root` fence and cooperative cancellation.
 pub async fn run_command_with_root_cancel(
     cmd: &str,
@@ -2016,6 +2169,7 @@ async fn try_direct_builtin(
     cwd: &Path,
     root: Option<&Path>,
     allowed_read_files: &Arc<Vec<PathBuf>>,
+    ephemeral: bool,
     start: Instant,
     timeout_ms: Option<u64>,
     cancel: Option<&CancelHandle>,
@@ -2034,8 +2188,10 @@ async fn try_direct_builtin(
     {
         return Ok(None);
     }
-    let stats = Arc::new(ExecStats::default());
-    stats.used_builtin.store(true, Ordering::Relaxed);
+    let mut stats_init = ExecStats::default();
+    stats_init.used_builtin.store(true, Ordering::Relaxed);
+    stats_init.ephemeral = ephemeral;
+    let stats = Arc::new(stats_init);
     #[cfg(test)]
     DIRECT_BUILTIN_HITS.with(|hits| hits.set(hits.get() + 1));
 
@@ -2084,65 +2240,128 @@ async fn try_direct_builtin(
     } else {
         HashMap::new()
     };
-    let (exit_code, stdout, stderr, used_external) = if spec.direct_tier == DirectTier::Instant {
-        dispatch_subcommand(&lower, &args, cwd, &direct_env, &ctx, None)
-    } else {
-        let cwd_owned = cwd.to_path_buf();
-        let lower_owned = lower.clone();
-        let ctx_owned = ctx.clone();
-        let mut handle = tokio::task::spawn_blocking(move || {
-            dispatch_subcommand(&lower_owned, &args, &cwd_owned, &direct_env, &ctx_owned, None)
-        });
-        if !watch {
-            handle
-                .await
-                .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?
+    let (mut exit_code, mut stdout, mut stderr, mut used_external) =
+        if spec.direct_tier == DirectTier::Instant {
+            dispatch_subcommand(&lower, &args, cwd, &direct_env, &ctx, None)
         } else {
-            enum RaceOutcome {
-                Done(Result<(i32, String, String, bool), tokio::task::JoinError>),
-                Cancelled,
-                TimedOut,
+            let cwd_owned = cwd.to_path_buf();
+            let lower_owned = lower.clone();
+            let args_owned = args.clone();
+            let ctx_owned = ctx.clone();
+            let mut handle = tokio::task::spawn_blocking(move || {
+                dispatch_subcommand(
+                    &lower_owned,
+                    &args_owned,
+                    &cwd_owned,
+                    &direct_env,
+                    &ctx_owned,
+                    None,
+                )
+            });
+            if !watch {
+                handle
+                    .await
+                    .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?
+            } else {
+                enum RaceOutcome {
+                    Done(Result<(i32, String, String, bool), tokio::task::JoinError>),
+                    Cancelled,
+                    TimedOut,
+                }
+                let cancel_fut = async {
+                    match cancel {
+                        Some(c) => c.cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let timeout_fut = async {
+                    match timeout_ms {
+                        Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let outcome = tokio::select! {
+                    res = &mut handle => RaceOutcome::Done(res),
+                    _ = cancel_fut => RaceOutcome::Cancelled,
+                    _ = timeout_fut => RaceOutcome::TimedOut,
+                };
+                match outcome {
+                    RaceOutcome::Done(res) => res
+                        .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?,
+                    aborted @ (RaceOutcome::Cancelled | RaceOutcome::TimedOut) => {
+                        // Client cancel leaves `timed_out` false; deadline expiry
+                        // sets both, matching the deno path's two branches.
+                        let is_timeout = matches!(aborted, RaceOutcome::TimedOut);
+                        if is_timeout {
+                            stats.timed_out.store(true, Ordering::Release);
+                        }
+                        stats.abort_flag.store(true, Ordering::Release);
+                        if let Some(ref ev) = abort_event {
+                            runner_win::signal_event(ev);
+                        }
+                        match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
+                            Ok(Ok((_, out, err, used_ext))) => (124, out, err, used_ext),
+                            Ok(Err(join_err)) => return Err(join_err.into()),
+                            Err(_elapsed) => (124, String::new(), String::new(), false),
+                        }
+                    }
+                }
             }
-            let cancel_fut = async {
-                match cancel {
-                    Some(c) => c.cancelled().await,
-                    None => std::future::pending::<()>().await,
+        };
+    if !used_external
+        && (exit_code == 1 || exit_code == 2)
+        && stderr.contains("unsupported flag")
+        && is_unsupported_flag_fallback_allowed(&lower, &ctx)
+    {
+        let proc_env = runner_win::cached_process_env();
+        if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
+            let reason = stderr.lines().next().unwrap_or("unsupported flag").trim().to_string();
+            let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+            let cwd_owned = cwd.to_path_buf();
+            let ctx_ext = ctx.clone();
+            let lower_owned = lower.clone();
+            let ext_deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
+            let ext_res = tokio::task::spawn_blocking(move || {
+                runner_win::run_external::<std::io::Empty>(
+                    &exe,
+                    &os_args,
+                    &cwd_owned,
+                    &proc_env,
+                    None,
+                    ext_deadline,
+                    &ctx_ext.stats.abort_flag,
+                    ctx_ext.abort_event.as_deref(),
+                )
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?;
+            stats.used_builtin.store(false, Ordering::Relaxed);
+            used_external = true;
+            match ext_res {
+                Ok(ext) => {
+                    if ext.reaped_helpers > 0 {
+                        stats
+                            .reaped_helpers
+                            .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
+                    }
+                    if ext.timed_out {
+                        stats.timed_out.store(true, Ordering::Relaxed);
+                    }
+                    exit_code = ext.exit_code;
+                    stdout = String::from_utf8_lossy(&ext.stdout).into_owned();
+                    let ext_err = String::from_utf8_lossy(&ext.stderr);
+                    stderr = format!(
+                        "[fastsh: {reason} — falling back to external '{lower_owned}']\n{ext_err}"
+                    );
                 }
-            };
-            let timeout_fut = async {
-                match timeout_ms {
-                    Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let outcome = tokio::select! {
-                res = &mut handle => RaceOutcome::Done(res),
-                _ = cancel_fut => RaceOutcome::Cancelled,
-                _ = timeout_fut => RaceOutcome::TimedOut,
-            };
-            match outcome {
-                RaceOutcome::Done(res) => res
-                    .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?,
-                aborted @ (RaceOutcome::Cancelled | RaceOutcome::TimedOut) => {
-                    // Client cancel leaves `timed_out` false; deadline expiry
-                    // sets both, matching the deno path's two branches.
-                    let is_timeout = matches!(aborted, RaceOutcome::TimedOut);
-                    if is_timeout {
-                        stats.timed_out.store(true, Ordering::Release);
-                    }
-                    stats.abort_flag.store(true, Ordering::Release);
-                    if let Some(ref ev) = abort_event {
-                        runner_win::signal_event(ev);
-                    }
-                    match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
-                        Ok(Ok((_, out, err, used_ext))) => (124, out, err, used_ext),
-                        Ok(Err(join_err)) => return Err(join_err.into()),
-                        Err(_elapsed) => (124, String::new(), String::new(), false),
-                    }
+                Err(msg) => {
+                    exit_code = 1;
+                    stdout = String::new();
+                    stderr = format!("{msg}\n");
                 }
             }
         }
-    };
+    }
     if used_external {
         stats.used_external.store(true, Ordering::Relaxed);
     }
@@ -2176,6 +2395,30 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
     extra_env: Option<&HashMap<OsString, OsString>>,
     allowed_read_files: Vec<PathBuf>,
     cancel: Option<CancelHandle>,
+) -> anyhow::Result<RunOutput> {
+    run_command_with_root_env_and_files_cancel_opts(
+        cmd,
+        cwd,
+        timeout_ms,
+        root,
+        extra_env,
+        allowed_read_files,
+        cancel,
+        false,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_command_with_root_env_and_files_cancel_opts(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    root: Option<&Path>,
+    extra_env: Option<&HashMap<OsString, OsString>>,
+    allowed_read_files: Vec<PathBuf>,
+    cancel: Option<CancelHandle>,
+    ephemeral_direct: bool,
 ) -> anyhow::Result<RunOutput> {
     let timeout_ms = timeout_ms.map(|ms| ms.min(MAX_TIMEOUT_MS));
     let start = Instant::now();
@@ -2227,6 +2470,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
             &resolved_cwd,
             root_owned.as_deref(),
             &allowed_read_files,
+            ephemeral_direct,
             start,
             timeout_ms,
             cancel.as_ref(),

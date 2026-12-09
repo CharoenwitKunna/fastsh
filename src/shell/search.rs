@@ -334,8 +334,9 @@ impl WorkspaceWalk {
         }
 
         let cache = workspace_cache::global();
+        let cache_active = !ctx.stats.ephemeral && cache.is_enabled();
         let mut lead_guard: Option<TreeBuildGuard> = None;
-        if cfg.standard_filters && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
+        if cache_active && cfg.standard_filters && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
             let hot_tree = if ov.is_none() {
                 match cache.get_or_lead_tree(
                     &cfg.roots[0],
@@ -441,13 +442,14 @@ impl WorkspaceWalk {
         let permit = WalkPermit::acquire();
         let apply_default_noise = cfg.standard_filters && !cfg.no_ignore && !root_has_gitignore(cfg.roots);
         let walk_ticket: Option<(Arc<DirWatcher>, u64)> =
-            if cfg.standard_filters && cfg.roots.len() == 1 && cfg.roots[0].is_dir() && cache.is_enabled() {
+            if cache_active && cfg.standard_filters && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
                 cache.begin_watched_walk(&cfg.roots[0])
             } else {
                 None
             };
         // Only populate the unfiltered `(root, hidden, no_ignore, max_depth)` cache when no glob overrides filter the walk.
         let record_tree = walk_ticket.is_some() && ov.is_none();
+        let collect_small_bytes = cache_small_bytes && record_tree;
         let mut wb = build_walk(
             cfg.roots,
             cfg.standard_filters,
@@ -591,7 +593,7 @@ impl WorkspaceWalk {
                         }
                     }
 
-                    let preloaded = if cache_small_bytes && is_f && record_tree {
+                    let preloaded = if collect_small_bytes && is_f {
                         fs::File::open(path).ok().and_then(|mut f| {
                             let m = f.metadata().ok()?;
                             let (sz, mt) = workspace_cache::metadata_sig(&m);
@@ -700,7 +702,7 @@ impl WorkspaceWalk {
 // Built-in: `rg` / `grep` (parallel `WorkspaceWalk` + `grep-searcher` + `grep-regex`)
 // ============================================================================
 
-const RG_FLAGS: &[FlagSpec] = &[
+pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
     FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
     FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
@@ -739,9 +741,10 @@ const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
     FlagSpec::str("regexp", Some('e'), Some("regexp")),
     FlagSpec::str("encoding", Some('E'), Some("encoding")),
+    FlagSpec::flag("no_messages", None, Some("no-messages")),
 ];
 
-const GREP_FLAGS: &[FlagSpec] = &[
+pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
     FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
     FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
@@ -780,6 +783,7 @@ const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
     FlagSpec::str("regexp", Some('e'), Some("regexp")),
     FlagSpec::str("encoding", None, Some("encoding")),
+    FlagSpec::flag("no_messages", None, Some("no-messages")),
 ];
 
 pub(super) struct SearchCommand {
@@ -1180,6 +1184,7 @@ pub(super) fn run_search_sync(
     let per_pattern_counts = parsed.has("counts");
     let files_mode = parsed.has("files");
     let quiet = parsed.has("quiet");
+    let no_messages = parsed.has("no_messages");
     let only_matching = parsed.has("only_matching");
     let text_mode = parsed.has("text");
     let encoding_mode = if let Some(enc_name) = parsed.last_str("encoding") {
@@ -1298,6 +1303,7 @@ pub(super) fn run_search_sync(
             text_mode,
             encoding_mode,
             fallback_enc,
+            no_messages,
             max_depth,
             &globs,
             &types,
@@ -1544,18 +1550,26 @@ pub(super) fn run_search_sync(
     }
 
     let mut err_out = String::new();
+    let mut had_io_error = !visit_outcome.errors.is_empty();
     for e in visit_outcome.errors {
-        err_out.push_str(&format!("{cmd_name}: {e}\n"));
+        if !no_messages {
+            err_out.push_str(&format!("{cmd_name}: {e}\n"));
+        }
     }
     if let Ok(g) = search_errors.lock() {
-        for e in g.iter() {
-            err_out.push_str(e);
+        if !g.is_empty() {
+            had_io_error = true;
+            if !no_messages {
+                for e in g.iter() {
+                    err_out.push_str(e);
+                }
+            }
         }
     }
     let code = search_exit_code(
         found_any.load(Ordering::Relaxed),
         quiet,
-        is_rg && !err_out.is_empty(),
+        is_rg && had_io_error,
     );
     if quiet {
         let err_out = if is_rg { err_out } else { String::new() };
@@ -1765,6 +1779,7 @@ fn run_rg_counts(
     text_mode: bool,
     encoding_mode: EncodingMode,
     fallback_enc: Option<&'static encoding_rs::Encoding>,
+    no_messages: bool,
     max_depth: Option<usize>,
     globs: &[String],
     types: &[String],
@@ -1945,12 +1960,31 @@ fn run_rg_counts(
             return Ok((124, String::new(), String::new()));
         }
         counts = total_acc.into_inner().unwrap_or(counts);
+        let mut had_io_error = !visit_outcome.errors.is_empty();
         for e in visit_outcome.errors {
-            err_out.push_str(&format!("rg: {e}\n"));
+            if !no_messages {
+                err_out.push_str(&format!("rg: {e}\n"));
+            }
         }
-        for e in read_errors.into_inner().unwrap_or_default() {
-            err_out.push_str(&e);
+        let errs = read_errors.into_inner().unwrap_or_default();
+        if !errs.is_empty() {
+            had_io_error = true;
+            if !no_messages {
+                for e in errs {
+                    err_out.push_str(&e);
+                }
+            }
         }
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return Ok((124, String::new(), String::new()));
+        }
+
+        let mut out = String::new();
+        let any = counts.iter().any(|&c| c > 0);
+        for (pat, c) in patterns.iter().zip(counts.iter()) {
+            out.push_str(&format!("{pat}\t{c}\n"));
+        }
+        return Ok((search_exit_code(any, false, had_io_error), out, err_out));
     }
 
     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -2009,7 +2043,7 @@ fn run_rg_files(
 // Built-in: `fd` and `find`
 // ============================================================================
 
-const FD_FLAGS: &[FlagSpec] = &[
+pub(super) const FD_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("hidden", Some('H'), Some("hidden")),
     FlagSpec::flag("no_ignore", Some('I'), Some("no-ignore")),
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),

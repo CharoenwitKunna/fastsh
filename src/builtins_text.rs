@@ -171,7 +171,7 @@ fn read_raw_inputs(
     Ok(out)
 }
 
-const CUT_SPECS: &[FlagSpec] = &[
+pub(crate) const CUT_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("only_delimited", Some('s'), Some("only-delimited")),
     FlagSpec::flag("complement", None, Some("complement")),
     FlagSpec::str("delimiter", Some('d'), Some("delimiter")),
@@ -485,7 +485,7 @@ fn expand_tr_set(spec: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-const TR_SPECS: &[FlagSpec] = &[
+pub(crate) const TR_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("delete", Some('d'), Some("delete")),
     FlagSpec::flag("squeeze", Some('s'), Some("squeeze-repeats")),
     FlagSpec::flag("complement", Some('c'), Some("complement")),
@@ -807,7 +807,7 @@ fn chunk_xargs_args(base_args: &[String], items: &[String], max_args: Option<usi
     out
 }
 
-const XARGS_SPECS: &[FlagSpec] = &[
+pub(crate) const XARGS_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("null", Some('0'), Some("null")),
     FlagSpec::flag("no_run_empty", Some('r'), Some("no-run-if-empty")),
     FlagSpec::flag("trace", Some('t'), Some("verbose")),
@@ -995,7 +995,7 @@ impl ShellCommand for NlCommand {
     }
 }
 
-const NL_SPECS: &[FlagSpec] = &[
+pub(crate) const NL_SPECS: &[FlagSpec] = &[
     FlagSpec::str("body_numbering", Some('b'), Some("body-numbering")),
     FlagSpec::usize_range("width", Some('w'), Some("number-width"), 1, usize::MAX),
     FlagSpec::str("sep", Some('s'), Some("number-separator")),
@@ -1086,7 +1086,7 @@ impl ShellCommand for StatCommand {
     }
 }
 
-const STAT_SPECS: &[FlagSpec] = &[
+pub(crate) const STAT_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("lines", Some('l'), Some("lines")),
     FlagSpec::str("format", Some('c'), Some("format")),
     FlagSpec::flag("help", Some('h'), Some("help")),
@@ -1292,7 +1292,7 @@ impl ShellCommand for DuCommand {
     }
 }
 
-const DU_SPECS: &[FlagSpec] = &[
+pub(crate) const DU_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("summarize", Some('s'), Some("summarize")),
     FlagSpec::flag("human", Some('h'), Some("human-readable")),
     FlagSpec::usize_range("max_depth", Some('d'), Some("max-depth"), 0, usize::MAX),
@@ -1465,7 +1465,7 @@ impl ShellCommand for PathUtilCommand {
     }
 }
 
-const PATH_UTIL_SPECS: &[FlagSpec] = &[FlagSpec::flag("help", Some('h'), Some("help"))];
+pub(crate) const PATH_UTIL_SPECS: &[FlagSpec] = &[FlagSpec::flag("help", Some('h'), Some("help"))];
 
 pub(crate) fn run_path_util_sync(
     kind: PathUtilKind,
@@ -5050,7 +5050,7 @@ fn parse_awk_simple(toks: &[AwkTok]) -> Result<AwkStmt, String> {
     }
 }
 
-const AWK_SPECS: &[FlagSpec] = &[
+pub(crate) const AWK_SPECS: &[FlagSpec] = &[
     FlagSpec::str("field_sep", Some('F'), Some("field-separator")),
     FlagSpec::str("var", Some('v'), Some("assign")),
     FlagSpec::str("progfile", Some('f'), Some("file")),

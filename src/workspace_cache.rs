@@ -1660,7 +1660,14 @@ impl WorkspaceCache {
                 continue;
             }
             let canon = canonical_key(&p);
-            if is_symlink_or_reparse(&canon) {
+            let Ok(meta) = fs::symlink_metadata(&canon) else {
+                continue;
+            };
+            if meta.file_type().is_symlink()
+                || (meta.file_attributes() & 0x0400) != 0
+                || !meta.is_file()
+                || metadata_sig(&meta) != (size, mtime_ns)
+            {
                 continue;
             }
             let key = lru_key(&canon);
@@ -1678,16 +1685,6 @@ impl WorkspaceCache {
                 continue;
             };
             let ep_before = dw.content_epoch.load(Ordering::Acquire);
-            let Ok(meta) = fs::symlink_metadata(&canon) else {
-                continue;
-            };
-            if meta.file_type().is_symlink()
-                || (meta.file_attributes() & 0x0400) != 0
-                || !meta.is_file()
-                || metadata_sig(&meta) != (size, mtime_ns)
-            {
-                continue;
-            }
             if !dw.active.load(Ordering::Acquire)
                 || dw.content_epoch.load(Ordering::Acquire) != ep_before
             {

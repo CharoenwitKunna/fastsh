@@ -610,16 +610,35 @@ fn append_bytes_and_maybe_rotate(path: &Path, bytes: &[u8], count: u64) {
     let Some(_lock) = acquire_ledger_lock(path, true) else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
+    let opened = match OpenOptions::new().create(true).append(true).open(path) {
+        Ok(f) => Ok(f),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            OpenOptions::new().create(true).append(true).open(path)
+        }
+        Err(err) => Err(err),
+    };
+    let mut needs_rotate_check = false;
+    if let Ok(mut f) = opened {
+        let _ = f.write_all(bytes);
+        let prev = ROTATE_TICK.fetch_add(count, Ordering::Relaxed);
+        if crosses_rotate_boundary(prev, count) {
+            needs_rotate_check = f
+                .metadata()
+                .map(|m| m.len() > MAX_LEDGER_BYTES)
+                .unwrap_or(true);
+        }
+    } else {
+        let prev = ROTATE_TICK.fetch_add(count, Ordering::Relaxed);
+        if crosses_rotate_boundary(prev, count) {
+            needs_rotate_check = true;
         }
     }
-    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
-        let _ = f.write_all(bytes);
-    }
-    let prev = ROTATE_TICK.fetch_add(count, Ordering::Relaxed);
-    if crosses_rotate_boundary(prev, count) {
+    if needs_rotate_check {
         maybe_rotate_ledger(path);
     }
 }

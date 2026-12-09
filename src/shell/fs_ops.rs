@@ -135,7 +135,7 @@ pub(crate) fn read_text_inputs(
 // Built-in: `ls`
 // ============================================================================
 
-const LS_FLAGS: &[FlagSpec] = &[
+pub(super) const LS_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("all", Some('a'), Some("all")),
     FlagSpec::flag("almost_all", Some('A'), Some("almost-all")),
     FlagSpec::flag("long", Some('l'), None),
@@ -451,7 +451,7 @@ fn format_system_time(st: SystemTime) -> String {
 // Built-in: `cat`
 // ============================================================================
 
-const CAT_FLAGS: &[FlagSpec] = &[
+pub(super) const CAT_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("number_all", Some('n'), Some("number")),
     FlagSpec::flag("number_nonblank", Some('b'), Some("number-nonblank")),
     FlagSpec::flag("squeeze_blank", Some('s'), Some("squeeze-blank")),
@@ -616,7 +616,7 @@ pub(super) fn run_cat_sync(
 // Built-in: `head` & `tail`
 // ============================================================================
 
-const HEAD_TAIL_FLAGS: &[FlagSpec] = &[
+pub(super) const HEAD_TAIL_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("quiet", Some('q'), Some("quiet")).with_aliases(&["silent"]),
     FlagSpec::flag("verbose", Some('v'), Some("verbose")),
     FlagSpec::str("lines", Some('n'), Some("lines")),
@@ -1058,7 +1058,7 @@ pub(super) fn run_head_or_tail_sync(
 // Built-in: `wc`
 // ============================================================================
 
-const WC_FLAGS: &[FlagSpec] = &[
+pub(super) const WC_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("lines", Some('l'), Some("lines")),
     FlagSpec::flag("words", Some('w'), Some("words")),
     FlagSpec::flag("bytes", Some('c'), Some("bytes")),

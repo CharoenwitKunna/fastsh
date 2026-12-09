@@ -906,7 +906,7 @@ impl ShellCommand for IconvCommand {
     }
 }
 
-const ICONV_SPECS: &[FlagSpec] = &[
+pub(crate) const ICONV_SPECS: &[FlagSpec] = &[
     FlagSpec::str("from_code", Some('f'), Some("from-code")),
     FlagSpec::str("to_code", Some('t'), Some("to-code")),
     FlagSpec::str("output", Some('o'), Some("output")),
