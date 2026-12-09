@@ -812,6 +812,7 @@ pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
         .collect()
 }
 
+#[cfg(test)]
 pub fn reset_metrics_at_path(path: &Path) -> Result<(), String> {
     let Some(_lock) = acquire_ledger_lock(path, true) else {
         return Err("metrics ledger is busy (lock timed out)".to_string());
@@ -821,6 +822,34 @@ pub fn reset_metrics_at_path(path: &Path) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(_) => fs::write(path, b"").map_err(|e| format!("failed to clear ledger: {e}")),
     }
+}
+
+pub fn alerts_cleared_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!(
+        "{}.alerts-cleared",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("metrics.jsonl")
+    ))
+}
+
+pub fn read_alerts_cleared_ms(path: &Path) -> u64 {
+    let marker = alerts_cleared_path(path);
+    let Ok(raw) = fs::read_to_string(marker) else {
+        return 0;
+    };
+    raw.trim().parse::<u64>().unwrap_or(0)
+}
+
+pub fn clear_alerts_at_path(path: &Path, cleared_ms: u64) -> Result<(), String> {
+    let marker = alerts_cleared_path(path);
+    if let Some(parent) = marker.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let payload = format!("{cleared_ms}\n");
+    crate::atomic_fs::write_atomic_safe(&marker, payload.as_bytes(), None, false)
+        .map(|_| ())
+        .map_err(|e| format!("failed to clear alerts: {e}"))
 }
 
 pub use crate::agents::normalize_client;
@@ -1626,6 +1655,7 @@ pub fn build_session_event(
     }
 }
 
+#[cfg(test)]
 pub fn aggregate(
     events: &[MetricEvent],
     window: TimeWindow,
@@ -1633,6 +1663,18 @@ pub fn aggregate(
     project_filter: Option<&str>,
     agents: Vec<AgentStatus>,
     now_ms: u64,
+) -> DashboardSnapshot {
+    aggregate_with_alerts_since(events, window, client_filter, project_filter, agents, now_ms, 0)
+}
+
+pub fn aggregate_with_alerts_since(
+    events: &[MetricEvent],
+    window: TimeWindow,
+    client_filter: Option<&str>,
+    project_filter: Option<&str>,
+    agents: Vec<AgentStatus>,
+    now_ms: u64,
+    alerts_since_ms: u64,
 ) -> DashboardSnapshot {
     let cutoff = match window {
         TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
@@ -1870,12 +1912,30 @@ pub fn aggregate(
     });
     by_project.truncate(12);
 
+    let alert_filtered: Vec<&MetricEvent> = if alerts_since_ms > 0 {
+        filtered
+            .iter()
+            .copied()
+            .filter(|e| e.ts > alerts_since_ms)
+            .collect()
+    } else {
+        filtered.clone()
+    };
+    let (alert_builtin_jobs, alert_external_jobs) = if alerts_since_ms > 0 {
+        alert_filtered.iter().fold((0u64, 0u64), |(b, x), e| {
+            (b + e.builtin as u64, x + e.external as u64)
+        })
+    } else {
+        (totals.builtin_jobs, totals.external_jobs)
+    };
     let alerts = detect_alerts(
         events,
-        &filtered,
-        &totals,
+        &alert_filtered,
+        alert_builtin_jobs,
+        alert_external_jobs,
         &agents,
         c_filter.is_some() || p_filter.is_some(),
+        alerts_since_ms > 0,
     );
 
     let mut recent: Vec<MetricEvent> = filtered.iter().copied().cloned().collect();
@@ -1964,9 +2024,11 @@ fn build_buckets(events: &[&MetricEvent], window: TimeWindow, now_ms: u64) -> Ve
 fn detect_alerts(
     all_events: &[MetricEvent],
     filtered: &[&MetricEvent],
-    totals: &MeasuredTotals,
+    builtin_jobs: u64,
+    external_jobs: u64,
     agents: &[AgentStatus],
     has_active_filter: bool,
+    alerts_cleared: bool,
 ) -> Vec<DiagnosticAlert> {
     let mut alerts = Vec::new();
 
@@ -2074,8 +2136,8 @@ fn detect_alerts(
     }
 
     // 3. External fallback drag (>35% external spawns with >= 10 commands)
-    let total_mode = totals.builtin_jobs + totals.external_jobs;
-    if total_mode >= 10 && totals.external_jobs * 100 / total_mode > 35 {
+    let total_mode = builtin_jobs + external_jobs;
+    if total_mode >= 10 && external_jobs * 100 / total_mode > 35 {
         let mut ext_ops: HashMap<&str, u64> = HashMap::new();
         for e in filtered {
             if e.external > 0 {
@@ -2089,10 +2151,10 @@ fn detect_alerts(
             .max_by_key(|(_, ms)| *ms)
             .map(|(op, _)| op.to_string())
             .unwrap_or_else(|| "external tools".to_string());
-        let ext_pct = (totals.external_jobs * 100) / total_mode;
+        let ext_pct = (external_jobs * 100) / total_mode;
         let mut params = serde_json::Map::new();
         params.insert("pct".to_string(), serde_json::json!(ext_pct));
-        params.insert("external".to_string(), serde_json::json!(totals.external_jobs));
+        params.insert("external".to_string(), serde_json::json!(external_jobs));
         params.insert("top_op".to_string(), serde_json::json!(top_ext));
         alerts.push(DiagnosticAlert {
             severity: "warn",
@@ -2100,7 +2162,7 @@ fn detect_alerts(
             title: format!("High external process ratio ({ext_pct}%)"),
             detail: format!(
                 "{} external spawns (heaviest: `{top_ext}`). Swap simple searches/reads to built-ins (`rg`, `fd`, `awk`, `jq`, `slice`) where possible.",
-                totals.external_jobs
+                external_jobs
             ),
             client: None,
             project: None,
@@ -2108,8 +2170,8 @@ fn detect_alerts(
         });
     }
 
-    // 4. Configured-but-idle agents (never observed in ledger across all history)
-    if !has_active_filter {
+    // 4. Configured-but-idle agents (never observed in history, unless user cleared alerts)
+    if !has_active_filter && !alerts_cleared {
         let seen_clients: HashSet<&str> = all_events.iter().map(|e| e.client.as_str()).collect();
         for a in agents {
             if a.configured && !seen_clients.contains(a.id) {
@@ -3356,5 +3418,94 @@ mod tests {
             "expected explicit streak + total detail, got: {}",
             loops[0].detail
         );
+    }
+
+    #[test]
+    fn clear_alerts_hides_old_alerts_preserves_totals_and_surfaces_new_alerts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fastsh-clear-alerts-{}-{}.jsonl",
+            std::process::id(),
+            now_unix_ms()
+        ));
+        let marker = alerts_cleared_path(&tmp);
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&marker);
+
+        let now = 2_000_000_000_000u64;
+        let fail_out = mk_run_out("", true, 2, 0, 0);
+        let big_fmt = FormattedOutput {
+            text: "x".repeat(12_000),
+            raw_bytes: 50_000,
+            sent_bytes: 12_000,
+            spilled: false,
+        };
+        let mut events = Vec::new();
+        // 10 external failing/large events before clear -> triggers failure_loop, host_spill_risk, external_drag
+        for i in 0..10u64 {
+            let mut ev = build_run_event("antigravity", "run", "cargo check", Some("F:\\r\\alpha"), &fail_out, &big_fmt);
+            ev.ts = now - 60_000 + i * 1_000;
+            events.push(ev);
+        }
+        let idle_agent = AgentStatus {
+            id: "cursor",
+            name: "Cursor",
+            default_preset: Some("claude"),
+            detected: true,
+            configured: true,
+        };
+
+        let before = aggregate_with_alerts_since(
+            &events,
+            TimeWindow::H24,
+            None,
+            None,
+            vec![idle_agent.clone()],
+            now,
+            0,
+        );
+        assert!(before.alerts.iter().any(|a| a.kind == "failure_loop"));
+        assert!(before.alerts.iter().any(|a| a.kind == "host_spill_risk"));
+        assert!(before.alerts.iter().any(|a| a.kind == "external_drag"));
+        assert!(before.alerts.iter().any(|a| a.kind == "configured_idle"));
+
+        // Persist clear timestamp and verify all prior alerts vanish while totals remain intact.
+        clear_alerts_at_path(&tmp, now).expect("clear_alerts_at_path should succeed");
+        assert_eq!(read_alerts_cleared_ms(&tmp), now);
+
+        let cleared = aggregate_with_alerts_since(
+            &events,
+            TimeWindow::H24,
+            None,
+            None,
+            vec![idle_agent.clone()],
+            now + 5_000,
+            read_alerts_cleared_ms(&tmp),
+        );
+        assert!(cleared.alerts.is_empty(), "expected 0 alerts after clear, got: {:?}", cleared.alerts);
+        assert_eq!(cleared.total_ledger_events, before.total_ledger_events);
+        assert_eq!(cleared.totals.commands, before.totals.commands);
+        assert_eq!(cleared.totals.bytes_saved, before.totals.bytes_saved);
+
+        // New failing loop after clear timestamp must still appear.
+        for i in 1..=3u64 {
+            let mut ev = build_run_event("antigravity", "run", "python train.py", Some("F:\\r\\alpha"), &fail_out, &big_fmt);
+            ev.ts = now + i * 1_000;
+            events.push(ev);
+        }
+        let after_new = aggregate_with_alerts_since(
+            &events,
+            TimeWindow::H24,
+            None,
+            None,
+            vec![idle_agent],
+            now + 10_000,
+            read_alerts_cleared_ms(&tmp),
+        );
+        assert!(after_new.alerts.iter().any(|a| a.kind == "failure_loop"));
+        assert!(after_new.alerts.iter().any(|a| a.kind == "host_spill_risk"));
+        assert!(!after_new.alerts.iter().any(|a| a.kind == "configured_idle"));
+
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&marker);
     }
 }

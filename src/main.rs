@@ -111,7 +111,7 @@ enum Commands {
         #[arg(long)]
         root: Option<String>,
     },
-    /// Print instant measured efficiency & health summary from the local ledger
+    /// Print instant measured efficiency & health summary from local usage history
     Stats {
         /// Rolling window: 24h, 7d, or all
         #[arg(long, default_value = "24h")]
@@ -859,15 +859,18 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             wait_res?;
         }
         Commands::Stats { window, json } => {
-            let events = metrics::read_events_from_path(&metrics::metrics_path());
+            let path = metrics::metrics_path();
+            let events = metrics::read_events_from_path(&path);
+            let alerts_since_ms = metrics::read_alerts_cleared_ms(&path);
             let agents = install::inspect_agent_status();
-            let snap = metrics::aggregate(
+            let snap = metrics::aggregate_with_alerts_since(
                 &events,
                 metrics::TimeWindow::parse(&window),
                 None,
                 None,
                 agents,
                 metrics::now_unix_ms(),
+                alerts_since_ms,
             );
             if json {
                 println!("{}", serde_json::to_string_pretty(&snap)?);
