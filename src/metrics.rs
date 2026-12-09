@@ -340,7 +340,14 @@ pub fn now_unix_ms() -> u64 {
 }
 
 pub fn metrics_enabled() -> bool {
-    !crate::install::env_flag_enabled("FASTSH_NO_METRICS")
+    #[cfg(test)]
+    {
+        false
+    }
+    #[cfg(not(test))]
+    {
+        !crate::install::env_flag_enabled("FASTSH_NO_METRICS")
+    }
 }
 
 pub fn metrics_path() -> PathBuf {
@@ -385,6 +392,7 @@ pub struct MetricsWriter {
     handle: Mutex<Option<thread::JoinHandle<()>>>,
     capacity: usize,
     dropped: AtomicU64,
+    path_override: Option<PathBuf>,
 }
 
 impl Default for MetricsWriter {
@@ -398,6 +406,13 @@ impl MetricsWriter {
         Self::with_capacity(METRICS_QUEUE_CAPACITY)
     }
 
+    #[cfg(test)]
+    pub fn with_path(path: PathBuf) -> Self {
+        let mut w = Self::with_capacity(METRICS_QUEUE_CAPACITY);
+        w.path_override = Some(path);
+        w
+    }
+
     fn with_capacity(capacity: usize) -> Self {
         Self {
             channel: RwLock::new(WriterChannel {
@@ -407,10 +422,14 @@ impl MetricsWriter {
             handle: Mutex::new(None),
             capacity: capacity.max(1),
             dropped: AtomicU64::new(0),
+            path_override: None,
         }
     }
 
     pub fn record(&self, event: MetricEvent) -> bool {
+        if let Some(ref path) = self.path_override {
+            return self.enqueue_to_path(path.clone(), event);
+        }
         if !metrics_enabled() {
             return false;
         }
@@ -1333,6 +1352,72 @@ pub fn hash_op_sig(project: &str, cmd: &str) -> String {
     format!("{h:016x}")
 }
 
+/// Returns the command verb of the final command segment in `cmd` (including `[`).
+fn last_command_verb(cmd: &str) -> Option<String> {
+    let segs = split_unquoted_commands(cmd);
+    let last_seg = segs.iter().rev().find(|s| !s.trim().is_empty())?;
+    for tok in split_unquoted_tokens(last_seg) {
+        if tok == "!"
+            || tok == "("
+            || tok == ")"
+            || tok == "{"
+            || tok == "}"
+            || tok == "&"
+            || tok == ";;"
+            || is_env_assignment_tok(&tok)
+        {
+            continue;
+        }
+        if matches!(
+            tok.as_str(),
+            "if" | "then"
+                | "else"
+                | "elif"
+                | "fi"
+                | "for"
+                | "while"
+                | "until"
+                | "do"
+                | "done"
+                | "case"
+                | "esac"
+                | "time"
+                | "command"
+                | "exec"
+        ) {
+            continue;
+        }
+        if tok == "[" {
+            return Some("[".to_string());
+        }
+        return clean_verb(&tok);
+    }
+    None
+}
+
+/// Classifies whether a command result is an actual execution failure.
+///
+/// For POSIX search/compare/predicate commands (`rg`, `grep`, `diff`, `test`, `[`), exit code `1`
+/// with empty stderr is a normal non-match/differ/false result (exit `>= 2` or stderr is an error).
+pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
+    if out.timed_out {
+        return true;
+    }
+    if out.exit_code == 0 {
+        return false;
+    }
+    if out.exit_code == 1
+        && out.stderr.trim().is_empty()
+        && matches!(
+            last_command_verb(cmd).as_deref(),
+            Some("rg" | "grep" | "diff" | "test" | "[")
+        )
+    {
+        return false;
+    }
+    true
+}
+
 pub fn build_run_event(
     client: &str,
     tool: &str,
@@ -1360,7 +1445,7 @@ pub fn build_run_event(
         jobs: 1,
         builtin: u32::from(!out.used_external),
         external: u32::from(out.used_external),
-        failed: u32::from(out.exit_code != 0 || out.timed_out),
+        failed: u32::from(is_command_failure(cmd, out)),
         timed_out: u32::from(out.timed_out),
         reaped: out.reaped_helpers as u32,
         dag: false,
@@ -1419,7 +1504,7 @@ pub fn build_batch_event(
                 } else {
                     builtin += 1;
                 }
-                let is_fail = o.exit_code != 0 || o.timed_out;
+                let is_fail = is_command_failure(&job.cmd, o);
                 if is_fail {
                     failed += 1;
                     if first_fail_sig_src.is_none() {
@@ -1885,13 +1970,16 @@ fn detect_alerts(
 ) -> Vec<DiagnosticAlert> {
     let mut alerts = Vec::new();
 
-    // 1. Failing command retry loops (>= 3 identical failing op_sig within 5 minutes)
+    // 1. Failing command retry loops (>= 3 identical failing op_sig within 5 minutes),
+    //    sorted most-recent first and capped so historical retries never drown out other alerts.
+    const MAX_FAILURE_LOOP_ALERTS: usize = 5;
     let mut fail_groups: HashMap<&str, Vec<&MetricEvent>> = HashMap::new();
     for e in filtered {
         if e.failed > 0 && !e.op_sig.is_empty() {
             fail_groups.entry(&e.op_sig).or_default().push(e);
         }
     }
+    let mut loop_candidates: Vec<(u64, usize, usize, String, DiagnosticAlert)> = Vec::new();
     let mut seen_loop_sigs: HashSet<String> = HashSet::new();
     for (sig, mut list) in fail_groups {
         if list.len() < 3 {
@@ -1912,6 +2000,8 @@ fn detect_alerts(
             }
         }
         if best_streak >= 3 && seen_loop_sigs.insert(sig.to_string()) {
+            let latest_ts = list.last().map(|e| e.ts).unwrap_or(best_sample.ts);
+            let total = list.len();
             let verbs = if best_sample.ops.is_empty() {
                 "command".to_string()
             } else {
@@ -1920,26 +2010,48 @@ fn detect_alerts(
             let sig_short = &sig[..sig.len().min(6)];
             let mut params = serde_json::Map::new();
             params.insert("streak".to_string(), serde_json::json!(best_streak));
-            params.insert("total".to_string(), serde_json::json!(list.len()));
+            params.insert("total".to_string(), serde_json::json!(total));
             params.insert("verbs".to_string(), serde_json::json!(verbs));
             params.insert("client".to_string(), serde_json::json!(best_sample.client));
             params.insert("project".to_string(), serde_json::json!(best_sample.project));
             params.insert("sig".to_string(), serde_json::json!(sig_short));
-            alerts.push(DiagnosticAlert {
-                severity: "error",
-                kind: "failure_loop",
-                title: format!("Repeat failure loop ({best_streak}x in 5m)"),
-                detail: format!(
-                    "{} failed {}x running `{verbs}` in {} (sig {sig_short}).",
-                    client_display_name(&best_sample.client),
-                    list.len(),
+            let client_disp = client_display_name(&best_sample.client);
+            let detail = if total > best_streak {
+                format!(
+                    "{client_disp} failed {best_streak}x in 5m ({total}x total) running `{verbs}` in {} (sig {sig_short}).",
                     best_sample.project,
-                ),
-                client: Some(best_sample.client.clone()),
-                project: Some(best_sample.project.clone()),
-                params,
-            });
+                )
+            } else {
+                format!(
+                    "{client_disp} failed {best_streak}x in 5m running `{verbs}` in {} (sig {sig_short}).",
+                    best_sample.project,
+                )
+            };
+            loop_candidates.push((
+                latest_ts,
+                best_streak,
+                total,
+                sig.to_string(),
+                DiagnosticAlert {
+                    severity: "error",
+                    kind: "failure_loop",
+                    title: format!("Repeat failure loop ({best_streak}x in 5m)"),
+                    detail,
+                    client: Some(best_sample.client.clone()),
+                    project: Some(best_sample.project.clone()),
+                    params,
+                },
+            ));
         }
+    }
+    loop_candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    for (_, _, _, _, alert) in loop_candidates.into_iter().take(MAX_FAILURE_LOOP_ALERTS) {
+        alerts.push(alert);
     }
 
     // 2. Host inline spill risks (>10,000 B for Antigravity; >16,384 B run cap for other hosts)
@@ -3177,5 +3289,72 @@ mod tests {
         assert!(other.detail.contains("projX"), "{}", other.detail);
         assert!(other.detail.contains("cat"), "{}", other.detail);
         assert!(other.detail.contains("rg"), "{}", other.detail);
+    }
+
+    #[test]
+    fn posix_exit_one_non_errors_are_not_counted_as_failures_and_loops_are_capped() {
+        let fmt = FormattedOutput {
+            text: String::new(),
+            raw_bytes: 0,
+            sent_bytes: 0,
+            spilled: false,
+        };
+        let exit1_clean = mk_run_out("", false, 1, 0, 0);
+        let mut exit1_stderr = mk_run_out("", false, 1, 0, 0);
+        exit1_stderr.stderr = "[blocked by --root]".to_string();
+        let exit2 = mk_run_out("", false, 2, 0, 0);
+
+        // Normal exit-1 outcomes (no match / files differ / predicate false) do NOT count as failures.
+        for cmd in [
+            "rg missing_symbol src/",
+            "cat foo.txt | rg missing_symbol",
+            "grep nope file.txt",
+            "diff a.txt b.txt",
+            "test -f nonexistent",
+            "[ -d nonexistent ]",
+        ] {
+            let ev = build_run_event("cli", "run", cmd, Some("F:\\r\\alpha"), &exit1_clean, &fmt);
+            assert_eq!(ev.failed, 0, "expected exit-1 non-error for `{cmd}`");
+        }
+
+        // Real errors (stderr on exit 1, exit >= 2, or other commands like cargo/echo) STILL count.
+        assert_eq!(
+            build_run_event("cli", "run", "rg x ../outside", Some("F:\\r\\alpha"), &exit1_stderr, &fmt).failed,
+            1
+        );
+        assert_eq!(
+            build_run_event("cli", "run", "diff missing1 missing2", Some("F:\\r\\alpha"), &exit2, &fmt).failed,
+            1
+        );
+        assert_eq!(
+            build_run_event("cli", "run", "cargo check", Some("F:\\r\\alpha"), &exit1_clean, &fmt).failed,
+            1
+        );
+
+        // Failure-loop alerts are capped at 5 (most recent first) and clarify streak vs total.
+        let now = 2_000_000_000_000u64;
+        let mut events = Vec::new();
+        for g in 0..8u64 {
+            let cmd = format!("cargo test case_{g}");
+            let base_ts = now - (8 - g) * 600_000;
+            // Create 3 failures within 5m + 1 earlier failure outside the 5m window (total=4, streak=3)
+            for offset in [400_000u64, 30_000, 20_000, 10_000] {
+                let mut ev = build_run_event("antigravity", "run", &cmd, Some("F:\\r\\alpha"), &exit2, &fmt);
+                ev.ts = base_ts.saturating_sub(offset);
+                events.push(ev);
+            }
+        }
+        let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
+        let loops: Vec<&DiagnosticAlert> = snap
+            .alerts
+            .iter()
+            .filter(|a| a.kind == "failure_loop")
+            .collect();
+        assert_eq!(loops.len(), 5, "failure_loop alerts must be capped at 5");
+        assert!(
+            loops[0].detail.contains("3x in 5m (4x total)"),
+            "expected explicit streak + total detail, got: {}",
+            loops[0].detail
+        );
     }
 }

@@ -228,10 +228,19 @@ struct FastshMcp {
 
 impl FastshMcp {
     fn new(root: Option<PathBuf>) -> Self {
+        Self::with_metrics_writer(root, Arc::new(metrics::MetricsWriter::new()))
+    }
+
+    #[cfg(test)]
+    fn with_metrics_path(root: Option<PathBuf>, metrics_path: PathBuf) -> Self {
+        Self::with_metrics_writer(root, Arc::new(metrics::MetricsWriter::with_path(metrics_path)))
+    }
+
+    fn with_metrics_writer(root: Option<PathBuf>, metrics_writer: Arc<metrics::MetricsWriter>) -> Self {
         Self {
             tool_router: Self::tool_router(),
             sessions: Arc::new(SessionManager::new()),
-            metrics_writer: Arc::new(metrics::MetricsWriter::new()),
+            metrics_writer,
             root,
             run_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES),
             batch_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES),
@@ -935,9 +944,17 @@ mod tests {
     async fn mcp_run_error_records_metrics_and_session_error_reports_real_elapsed_ms() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+        let metrics_file = std::env::temp_dir().join(format!(
+            "fastsh_mcp_err_metrics_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&metrics_file);
+        let mcp = FastshMcp::with_metrics_path(None, metrics_file.clone());
+        let writer = mcp.metrics_writer();
+
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
         let server_task = tokio::spawn(async move {
-            let svc = FastshMcp::new(None).serve(server_io).await.unwrap();
+            let svc = mcp.serve(server_io).await.unwrap();
             let _ = svc.waiting().await;
         });
 
@@ -983,6 +1000,13 @@ mod tests {
         drop(w);
         drop(reader);
         server_task.await.unwrap();
+        writer.shutdown();
+
+        let recorded = metrics::read_events_from_path(&metrics_file);
+        assert_eq!(recorded.len(), 2, "expected run + session error events in isolated temp ledger");
+        assert!(recorded.iter().all(|e| e.failed == 1));
+        let _ = std::fs::remove_file(&metrics_file);
+        let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
     }
 
     #[test]
