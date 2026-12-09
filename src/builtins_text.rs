@@ -729,15 +729,27 @@ impl ShellCommand for XargsCommand {
     }
 }
 
-fn split_xargs_items(bytes: &[u8], null_sep: bool, line_mode: bool) -> Vec<String> {
-    let raw = String::from_utf8_lossy(bytes);
+fn split_xargs_items(
+    bytes: &[u8],
+    null_sep: bool,
+    line_mode: bool,
+    ctx: &ExecCtx,
+) -> Vec<String> {
+    let pref = ctx.fallback_preference();
     if null_sep {
-        return raw
-            .split('\0')
-            .filter(|s| !s.is_empty())
-            .map(|s| s.to_string())
+        return bytes
+            .split(|&b| b == 0)
+            .filter(|seg| !seg.is_empty())
+            .map(|seg| {
+                let dec = crate::encoding::decode_bytes_smart(seg, pref, true);
+                ctx.record_lossy_replacements(dec.invalid_sequences);
+                dec.text
+            })
             .collect();
     }
+    let dec = crate::encoding::decode_bytes_smart(bytes, pref, true);
+    ctx.record_lossy_replacements(dec.invalid_sequences);
+    let raw = dec.text;
     if line_mode {
         return raw
             .lines()
@@ -876,7 +888,7 @@ pub(crate) fn run_xargs_sync(
     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
         return 124;
     }
-    let items = split_xargs_items(&data, null_sep, replace_str.is_some());
+    let items = split_xargs_items(&data, null_sep, replace_str.is_some(), ctx);
     let (cmd_name, base_args): (String, Vec<String>) = if let Some(first) = pos.first() {
         (first.clone(), pos[1..].to_vec())
     } else {
@@ -5163,8 +5175,10 @@ pub(crate) fn run_awk_sync(
                     return 2;
                 }
             };
-            let raw = String::from_utf8_lossy(&bytes);
-            let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+            let dec_pf =
+                crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
+            ctx.record_lossy_replacements(dec_pf.invalid_sequences);
+            let clean = dec_pf.text.strip_prefix('\u{feff}').unwrap_or(&dec_pf.text);
             if !combined.is_empty() {
                 combined.push('\n');
             }
@@ -5230,7 +5244,10 @@ pub(crate) fn run_awk_sync(
                     }
                 }
             };
-            let text = String::from_utf8_lossy(&data_arc);
+            let dec_in =
+                crate::encoding::decode_bytes_smart(&data_arc, ctx.fallback_preference(), true);
+            ctx.record_lossy_replacements(dec_in.invalid_sequences);
+            let text = dec_in.text;
             vm.fnr = 0;
             for raw_line in text.lines() {
                 if vm.exit_code.is_some() || vm.aborted() {

@@ -1190,14 +1190,16 @@ struct DiffFileLines {
     ends_with_newline: bool,
 }
 
-fn split_diff_lines(bytes: &[u8]) -> DiffFileLines {
+fn split_diff_lines(bytes: &[u8], ctx: &ExecCtx) -> DiffFileLines {
     if bytes.is_empty() {
         return DiffFileLines {
             lines: Vec::new(),
             ends_with_newline: true,
         };
     }
-    let text = String::from_utf8_lossy(bytes);
+    let decoded = crate::encoding::decode_bytes_smart(bytes, ctx.fallback_preference(), true);
+    ctx.record_lossy_replacements(decoded.invalid_sequences);
+    let text = decoded.text;
     let ends_with_newline = text.ends_with('\n');
     let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
     if ends_with_newline {
@@ -1395,7 +1397,7 @@ pub(super) fn run_diff_sync(
                 let _ = stderr.write_line(&format!("diff: {p}: {e}"));
                 return Err(2);
             }
-            return Ok(split_diff_lines(&buf));
+            return Ok(split_diff_lines(&buf, ctx));
         }
         let full = match ctx.resolve_path(cwd, p, PathAccess::Read) {
             Ok(resolved) => resolved,
@@ -1405,7 +1407,7 @@ pub(super) fn run_diff_sync(
             }
         };
         match workspace_cache::global().read_file_verified(&full) {
-            Ok(b) => Ok(split_diff_lines(&b)),
+            Ok(b) => Ok(split_diff_lines(&b, ctx)),
             Err(e) if new_file && e.kind() == std::io::ErrorKind::NotFound => Ok(DiffFileLines {
                 lines: Vec::new(),
                 ends_with_newline: true,

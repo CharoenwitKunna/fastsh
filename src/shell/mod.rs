@@ -84,6 +84,8 @@ pub struct ExecStats {
     pub web_tag: Mutex<Option<String>>,
     pub hint: Mutex<Option<String>>,
     pub source_ref: Mutex<Option<SourceRef>>,
+    pub(crate) fallback_pref: Mutex<Option<crate::encoding::FallbackPreference>>,
+    pub(crate) lossy_replacements: AtomicUsize,
     pub web_raw_bytes: AtomicUsize,
     pub web_hits: AtomicUsize,
     pub web_cached_hits: AtomicUsize,
