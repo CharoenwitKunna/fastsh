@@ -81,7 +81,7 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 ## 5-Second Install (Previewable & Reversible)
 
-Download `fastsh-windows-x86_64.exe` from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:
+Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:
 
 ```powershell
 Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256
