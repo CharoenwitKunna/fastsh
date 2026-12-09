@@ -36,6 +36,8 @@ pub struct HomePaths {
     pub local_appdata: PathBuf,
     pub xdg_config: PathBuf,
     pub hermes_home: PathBuf,
+    /// Codex CLI directory: `CODEX_HOME` (with `~` expansion), else `%USERPROFILE%\.codex`.
+    pub codex_home: PathBuf,
     /// Pi agent directory: `PI_CODING_AGENT_DIR` (with `~` expansion), else `%USERPROFILE%\.pi\agent`.
     pub pi_agent_home: PathBuf,
     /// Oh-My-Pi agent directory: `PI_CONFIG_DIR` (default `.omp`) + optional `OMP_PROFILE` -> `.../agent`.
@@ -85,6 +87,12 @@ fn resolve_omp_agent_home(
     }
 }
 
+fn resolve_codex_home(user_profile: &Path, codex_home_env: Option<&str>) -> PathBuf {
+    codex_home_env
+        .and_then(|v| expand_tilde_env(v, user_profile))
+        .unwrap_or_else(|| user_profile.join(".codex"))
+}
+
 fn expand_tilde_env(raw: &str, user_profile: &Path) -> Option<PathBuf> {
     let t = raw.trim();
     if t.is_empty() {
@@ -132,6 +140,8 @@ impl HomePaths {
                     user_profile.join(".hermes")
                 }
             });
+        let codex_home_env = std::env::var("CODEX_HOME").ok();
+        let codex_home = resolve_codex_home(&user_profile, codex_home_env.as_deref());
         let pi_agent_home = std::env::var("PI_CODING_AGENT_DIR")
             .ok()
             .and_then(|v| expand_tilde_env(&v, &user_profile))
@@ -149,6 +159,7 @@ impl HomePaths {
             local_appdata,
             xdg_config,
             hermes_home,
+            codex_home,
             pi_agent_home,
             omp_agent_home,
         })
@@ -160,6 +171,7 @@ impl HomePaths {
             HomeBase::AppData => &self.appdata,
             HomeBase::XdgConfig => &self.xdg_config,
             HomeBase::HermesHome => &self.hermes_home,
+            HomeBase::CodexHome => &self.codex_home,
             HomeBase::PiAgentHome => &self.pi_agent_home,
             HomeBase::OmpAgentHome => &self.omp_agent_home,
         }
@@ -1025,6 +1037,11 @@ pub fn run_install_with_opts(
         out.push_str("\nNo supported AI agent config directories detected.\n");
     } else if dry_run || succeeded_count > 0 {
         out.push_str("\nRestart your AI agent (or reload MCP servers) to activate `fastsh`.\n");
+        if !with_rules {
+            out.push_str(
+                "Tip: Run `fastsh install --with-rules` so supported agents (including Codex CLI) prefer `fastsh` over their built-in shell.\n",
+            );
+        }
     }
     if with_rules {
         let rules = detect_rule_targets(homes, &targets, dry_run, no_hooks);
@@ -3414,6 +3431,7 @@ mod tests {
             base,
             HomePaths {
                 xdg_config: up.join(".config"),
+                codex_home: up.join(".codex"),
                 user_profile: up,
                 appdata: app,
                 local_appdata: loc.clone(),
@@ -4913,6 +4931,85 @@ model:
             serde_json::from_str(&fs::read_to_string(&agy_hooks).unwrap()).unwrap();
         assert!(agy_hooks_after.get("user-lint").is_some());
         assert!(agy_hooks_after.get("fastsh-enforce").is_none());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_codex_home_expands_tilde_and_falls_back_to_dot_codex() {
+        let up = Path::new(r"C:\Users\tester");
+        assert_eq!(resolve_codex_home(up, None), up.join(".codex"));
+        assert_eq!(resolve_codex_home(up, Some("")), up.join(".codex"));
+        assert_eq!(resolve_codex_home(up, Some("   ")), up.join(".codex"));
+        assert_eq!(resolve_codex_home(up, Some("~")), up);
+        assert_eq!(
+            resolve_codex_home(up, Some("~/custom-codex")),
+            up.join("custom-codex")
+        );
+        assert_eq!(
+            resolve_codex_home(up, Some(r"~\custom-codex")),
+            up.join("custom-codex")
+        );
+        assert_eq!(
+            resolve_codex_home(up, Some(r"D:\codex-home")),
+            PathBuf::from(r"D:\codex-home")
+        );
+    }
+
+    #[test]
+    fn codex_install_with_rules_writes_agents_md_and_tips_without_rules() {
+        let (base, mut homes) = temp_homes("codex_rules");
+        let custom_codex = base.join("custom_codex_home");
+        fs::create_dir_all(&custom_codex).unwrap();
+        homes.codex_home = custom_codex.clone();
+
+        let cfg_path = custom_codex.join("config.toml");
+        let agents_md = custom_codex.join("AGENTS.md");
+        fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
+        fs::write(&agents_md, "# Existing Codex Rules\nKeep diffs focused.\n").unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+
+        // Install without --with-rules writes config.toml and emits guidance toward --with-rules
+        let no_rules_out = run_install_with_opts(&homes, &exe, false, None, false, false).unwrap();
+        assert!(no_rules_out.contains("Codex CLI"), "{no_rules_out}");
+        assert!(
+            no_rules_out.contains("--with-rules"),
+            "expected --with-rules tip in output:\n{no_rules_out}"
+        );
+        assert!(!has_marked_block(&agents_md, RULE_BLOCK_START));
+        let cfg_txt = fs::read_to_string(&cfg_path).unwrap();
+        assert!(cfg_txt.contains("[mcp_servers.fastsh]"));
+
+        // Dry-run --with-rules previews AGENTS.md without mutating it
+        let dry_rules_out = run_install_with_opts(&homes, &exe, true, None, true, false).unwrap();
+        assert!(dry_rules_out.contains("AGENTS.md"), "{dry_rules_out}");
+        assert!(!has_marked_block(&agents_md, RULE_BLOCK_START));
+
+        // Live --with-rules writes marked fastsh block while preserving user rules, with no hook note
+        let rules_out = run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert!(rules_out.contains("AGENTS.md"), "{rules_out}");
+        let agents_txt = fs::read_to_string(&agents_md).unwrap();
+        assert!(agents_txt.starts_with("# Existing Codex Rules\nKeep diffs focused."));
+        assert!(has_marked_block(&agents_md, RULE_BLOCK_START));
+        assert!(agents_txt.contains("Use `fastsh` MCP (`run`, `run_batch`, `session`)"));
+        assert!(!agents_txt.contains("# allow-shell"));
+
+        // Re-running --with-rules is idempotent (only one marked block)
+        run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        let agents_again = fs::read_to_string(&agents_md).unwrap();
+        assert_eq!(agents_again.matches(RULE_BLOCK_START).count(), 1);
+        assert_eq!(agents_again.matches(RULE_BLOCK_END).count(), 1);
+
+        // Uninstall strips ONLY the marked fastsh block and [mcp_servers.fastsh]
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let agents_after = fs::read_to_string(&agents_md).unwrap();
+        assert!(agents_after.contains("# Existing Codex Rules"));
+        assert!(agents_after.contains("Keep diffs focused."));
+        assert!(!has_marked_block(&agents_md, RULE_BLOCK_START));
+        let cfg_after = fs::read_to_string(&cfg_path).unwrap();
+        assert!(cfg_after.contains("model = \"o3\""));
+        assert!(!cfg_after.contains("[mcp_servers.fastsh]"));
 
         let _ = fs::remove_dir_all(&base);
     }

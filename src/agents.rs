@@ -14,6 +14,7 @@ pub enum HomeBase {
     AppData,
     XdgConfig,
     HermesHome,
+    CodexHome,
     PiAgentHome,
     OmpAgentHome,
 }
@@ -338,15 +339,22 @@ pub const AGENTS: &[AgentSpec] = &[
         runtime_env_rules: &[RuntimeEnvRule::RuntimePrefix("CODEX_")],
         config: AgentConfigSpec {
             label: "Codex CLI",
-            base: HomeBase::UserProfile,
-            rel_dir: &[".codex"],
+            base: HomeBase::CodexHome,
+            rel_dir: &[],
             detect_rel_dir: None,
             file_name: "config.toml",
             preferred_alt_file_name: None,
             detect_mode: DetectMode::FileOrDir,
             kind: ConfigKindSpec::TomlServers,
         },
-        rules: &[],
+        rules: &[AgentRuleSpec {
+            base: HomeBase::CodexHome,
+            rel_path: &["AGENTS.md"],
+            format: RuleFormat::MarkedBlock {
+                mcp_prefixed: false,
+            },
+            requires_dir: None,
+        }],
         hook: None,
     },
     // 7. ZCode
