@@ -33,7 +33,7 @@ impl ExecCtx {
         match &self.root {
             Some(r) => match check_path_within_root_access(r, &candidate, access) {
                 Ok(p) => Ok(p),
-                Err(err) => {
+                Err(_) => {
                     if access == PathAccess::Read && !self.allowed_read_files.is_empty() {
                         if let Ok(canon) = canonicalize_clean(&candidate) {
                             if self.allowed_read_files.iter().any(|allowed| {
@@ -44,7 +44,7 @@ impl ExecCtx {
                             }
                         }
                     }
-                    Err(err)
+                    Err(blocked_root_path_err(raw, r))
                 }
             },
             None => Ok(candidate),
@@ -165,6 +165,13 @@ pub(super) fn path_starts_with_ci(candidate: &Path, root: &Path) -> bool {
 
 pub(super) fn blocked_root_err() -> String {
     "[blocked by --root: path escapes allowed root]".to_string()
+}
+
+pub(super) fn blocked_root_path_err(operand: &str, root: &Path) -> String {
+    format!(
+        "[blocked by --root: '{operand}' escapes allowed root '{}']",
+        root.display()
+    )
 }
 
 /// Fail-closed root containment check for Read, Write, and Unlink operations.

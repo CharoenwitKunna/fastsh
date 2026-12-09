@@ -17,7 +17,7 @@ mod web;
 mod workspace_cache;
 
 use std::io::{IsTerminal, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -619,6 +619,36 @@ fn resolve_cli_root(root_flag: Option<String>) -> anyhow::Result<Option<PathBuf>
     resolve_cli_root_from_env(root_flag, std::env::var("FASTSH_ROOT"))
 }
 
+/// Resolves the CLI working directory under `FASTSH_ROOT` against the caller's actual
+/// process working directory instead of silently rebasing into `FASTSH_ROOT`.
+/// Keeps in-root subdirectories intact and lets out-of-root working directories fail closed
+/// with `[blocked by --root: ...]` and exit 1.
+fn resolve_cli_effective_cwd_from(
+    explicit_cwd: Option<&str>,
+    resolved_root: Option<&Path>,
+    process_cwd: &Path,
+) -> Option<String> {
+    if resolved_root.is_none() {
+        return explicit_cwd.map(str::to_string);
+    }
+    let target = match explicit_cwd {
+        Some(raw) if !raw.trim().is_empty() => {
+            let p = shell::normalize_windows_path(raw);
+            if p.is_absolute()
+                || matches!(p.components().next(), Some(std::path::Component::Prefix(_)))
+            {
+                p
+            } else {
+                process_cwd.join(p)
+            }
+        }
+        _ => process_cwd.to_path_buf(),
+    };
+    let abs = std::path::absolute(&target).unwrap_or(target);
+    let clean = shell::canonicalize_clean(&abs).unwrap_or(abs);
+    Some(clean.to_string_lossy().into_owned())
+}
+
 fn main() -> anyhow::Result<()> {
     if std::env::args_os().len() == 1 && ui::launched_by_explorer_double_click() {
         if ui::spawn_detached_ui().is_ok() {
@@ -720,9 +750,15 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             quiet,
         } => {
             let resolved_root = resolve_cli_root(None)?;
+            let effective_cwd = if resolved_root.is_some() {
+                let proc_cwd = std::env::current_dir()?;
+                resolve_cli_effective_cwd_from(cwd.as_deref(), resolved_root.as_deref(), &proc_cwd)
+            } else {
+                cwd.clone()
+            };
             let mut out = shell::run_cli_command_with_root(
                 &cmd,
-                cwd.as_deref(),
+                effective_cwd.as_deref(),
                 timeout_ms,
                 resolved_root.as_deref(),
             )
@@ -809,6 +845,16 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             }
             if jobs.is_empty() {
                 anyhow::bail!("no batch jobs provided");
+            }
+            if resolved_root.is_some() {
+                let proc_cwd = std::env::current_dir()?;
+                for job in &mut jobs {
+                    job.cwd = resolve_cli_effective_cwd_from(
+                        job.cwd.as_deref(),
+                        resolved_root.as_deref(),
+                        &proc_cwd,
+                    );
+                }
             }
             let batch_out = shell::run_batch_with_root(jobs.clone(), max_concurrency, resolved_root.as_deref()).await;
             let formatted_text = batch_out.format_output(&jobs);
@@ -1147,5 +1193,150 @@ mod tests {
         let mut piped_out = mk_out("md", false, false);
         apply_cli_fetch_digest(&mut piped_out);
         assert_eq!(piped_out.stdout, big_md);
+    }
+
+    #[tokio::test]
+    async fn cli_fastsh_root_does_not_silently_rebase_out_of_root_or_subdir_cwd() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_issue47_cli_cwd_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("root");
+        let sub = root.join("sub");
+        let deep = sub.join("deep");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("rootfile.txt"), "r").unwrap();
+        std::fs::write(sub.join("subfile.txt"), "s").unwrap();
+        std::fs::write(outside.join("out.txt"), "o").unwrap();
+
+        let canon_root = shell::canonicalize_clean(&root).unwrap();
+        let canon_sub = shell::canonicalize_clean(&sub).unwrap();
+
+        // 1. Issue #47: caller's process cwd is `base` (outside FASTSH_ROOT) and `--cwd` is omitted.
+        // Effective CLI cwd stays `base`, so `rm -rf root` / `rm -rf outside` fail closed with exit 1
+        // instead of silently rebasing into `root` and returning exit 0 on ENOENT.
+        let cwd_outside = resolve_cli_effective_cwd_from(None, Some(&canon_root), &base);
+        for cmd in ["rm -rf root", "rm -rf outside"] {
+            let out = shell::run_cli_command_with_root(
+                cmd,
+                cwd_outside.as_deref(),
+                None,
+                Some(&canon_root),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.exit_code, 1, "{cmd}: stdout={} stderr={}", out.stdout, out.stderr);
+            assert!(
+                out.stderr.contains("[blocked by --root:") && out.stderr.contains("escapes allowed root"),
+                "{cmd}: stderr={}",
+                out.stderr
+            );
+        }
+        assert!(root.join("rootfile.txt").is_file());
+        assert!(outside.join("out.txt").is_file());
+
+        // 2. Caller's process cwd is `root/sub` (inside FASTSH_ROOT): stays in `root/sub`, does not jump up to `root`.
+        let cwd_sub = resolve_cli_effective_cwd_from(None, Some(&canon_root), &sub);
+        let out_pwd = shell::run_cli_command_with_root(
+            "pwd",
+            cwd_sub.as_deref(),
+            None,
+            Some(&canon_root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out_pwd.exit_code, 0, "stderr={}", out_pwd.stderr);
+        assert!(
+            out_pwd
+                .stdout
+                .trim()
+                .eq_ignore_ascii_case(&canon_sub.to_string_lossy()),
+            "expected {}, got {}",
+            canon_sub.display(),
+            out_pwd.stdout
+        );
+
+        // 3. Explicit `--cwd` inside root (real OS process cwd stays outside victim tree):
+        //    all four matrix cases from Issue #47 return exit 1 and name operand + root.
+        let cwd_root = resolve_cli_effective_cwd_from(Some("root"), Some(&canon_root), &base);
+        let r1 = shell::run_cli_command_with_root(
+            "cd sub && rm -rf ..",
+            cwd_root.as_deref(),
+            None,
+            Some(&canon_root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.exit_code, 1);
+        assert!(root.join("rootfile.txt").is_file());
+
+        let r2 = shell::run_cli_command_with_root(
+            "cd sub/deep && rm -rf ..",
+            cwd_root.as_deref(),
+            None,
+            Some(&canon_root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.exit_code, 1);
+        assert!(sub.join("subfile.txt").is_file());
+
+        let r3 = shell::run_cli_command_with_root(
+            &format!("rm -rf '{}'", canon_root.display()),
+            cwd_root.as_deref(),
+            None,
+            Some(&canon_root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r3.exit_code, 1);
+        assert!(
+            r3.stderr.contains("[blocked by --root: cannot delete root directory")
+                && r3.stderr.contains(&canon_root.to_string_lossy().to_string()),
+            "stderr={}",
+            r3.stderr
+        );
+        assert!(root.join("rootfile.txt").is_file());
+
+        let r4 = shell::run_cli_command_with_root(
+            "rm -rf ../outside",
+            cwd_root.as_deref(),
+            None,
+            Some(&canon_root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r4.exit_code, 1);
+        assert!(
+            r4.stderr.contains("[blocked by --root: '../outside' escapes allowed root")
+                && r4.stderr.contains(&canon_root.to_string_lossy().to_string()),
+            "stderr={}",
+            r4.stderr
+        );
+        assert!(outside.join("out.txt").is_file());
+
+        // 4. `mv` also refuses moving the root directory itself
+        let r_mv_root = shell::run_cli_command_with_root(
+            &format!("mv '{}' sub/moved", canon_root.display()),
+            cwd_root.as_deref(),
+            None,
+            Some(&canon_root),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_mv_root.exit_code, 1);
+        assert!(
+            r_mv_root.stderr.contains("[blocked by --root: cannot move root directory"),
+            "stderr={}",
+            r_mv_root.stderr
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

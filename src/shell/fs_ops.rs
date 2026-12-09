@@ -1756,7 +1756,10 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         }
         if let Some(ref root_dir) = ctx.root {
             if path_starts_with_ci(root_dir, &clean) && path_starts_with_ci(&clean, root_dir) {
-                err.push_str("[blocked by --root: cannot delete root directory]\n");
+                err.push_str(&format!(
+                    "[blocked by --root: cannot delete root directory '{raw}' (root: '{}')]\n",
+                    root_dir.display()
+                ));
                 code = 1;
                 continue;
             }
@@ -2060,6 +2063,16 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
+        if let Some(ref root_dir) = ctx.root {
+            if path_starts_with_ci(root_dir, &src) && path_starts_with_ci(&src, root_dir) {
+                err.push_str(&format!(
+                    "[blocked by --root: cannot move root directory '{src_raw}' (root: '{}')]\n",
+                    root_dir.display()
+                ));
+                code = 1;
+                continue;
+            }
+        }
         let target_cand = if dst.is_dir() {
             match src.file_name() {
                 Some(n) => dst.join(n),

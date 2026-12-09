@@ -4045,7 +4045,16 @@ async fn run_command_with_root_env_and_files_cancel_opts(
             let candidate = super::fence::resolve_arg_path(r, raw);
             match check_path_within_root_access(r, &candidate, PathAccess::Read) {
                 Ok(ok_path) => ok_path,
-                Err(msg) => return Ok(quick_error_output(start, &msg, 1)),
+                Err(_) => {
+                    return Ok(quick_error_output(
+                        start,
+                        &format!(
+                            "[blocked by --root: cwd '{raw}' escapes allowed root '{}']",
+                            r.display()
+                        ),
+                        1,
+                    ));
+                }
             }
         }
         (None, _) => resolve_cwd(cwd)?,
