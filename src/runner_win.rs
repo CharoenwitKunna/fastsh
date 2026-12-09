@@ -13,8 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, SetHandleInformation, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, STILL_ACTIVE,
+    CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, GENERIC_WRITE,
+    HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -1733,10 +1733,13 @@ fn read_primary_exit_code(process: &OwnedHandle) -> i32 {
     }
 }
 
-fn is_console_host_pid(pid: u32) -> bool {
+fn is_ignored_or_exited_helper_pid(pid: u32) -> bool {
     let h_raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if h_raw.is_null() {
-        return false;
+        // When a short-lived helper (e.g. conhost.exe) finishes tearing down before its
+        // JOB_OBJECT_MSG_EXIT_PROCESS packet is popped from the IOCP, OpenProcess fails with
+        // ERROR_INVALID_PARAMETER because the PID no longer exists.
+        return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
     }
     let proc_h = OwnedHandle(h_raw);
     let mut exit_code: u32 = 0;
@@ -1745,7 +1748,7 @@ fn is_console_host_pid(pid: u32) -> bool {
     {
         return true; // Already exited; don't count as a surviving helper.
     }
-    let mut img_buf = [0u16; 260];
+    let mut img_buf = [0u16; 1024];
     let mut img_len = img_buf.len() as u32;
     if unsafe { QueryFullProcessImageNameW(proc_h.raw(), 0, img_buf.as_mut_ptr(), &mut img_len) }
         != 0
@@ -1759,6 +1762,10 @@ fn is_console_host_pid(pid: u32) -> bool {
         if base == "conhost.exe" || base == "openconsole.exe" {
             return true;
         }
+    } else if unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) } == 0
+        || exit_code != STILL_ACTIVE as u32
+    {
+        return true; // Exited between the first check and image-name query.
     }
     false
 }
@@ -1766,7 +1773,7 @@ fn is_console_host_pid(pid: u32) -> bool {
 fn count_non_console_helpers(helper_pids: &HashSet<u32>) -> usize {
     helper_pids
         .iter()
-        .filter(|&&pid| !is_console_host_pid(pid))
+        .filter(|&&pid| !is_ignored_or_exited_helper_pid(pid))
         .count()
 }
 
@@ -2122,6 +2129,19 @@ mod tests {
         );
         assert_eq!(res.reaped_helpers, 0);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn count_non_console_helpers_ignores_exited_pids_and_counts_live_non_console_pids() {
+        let mut set = HashSet::new();
+        // Invalid/exited PID (not a multiple of 4, guaranteed absent on Windows) -> OpenProcess
+        // returns ERROR_INVALID_PARAMETER and must NOT be counted as a surviving helper.
+        set.insert(u32::MAX - 1);
+        assert_eq!(count_non_console_helpers(&set), 0);
+
+        // Current test binary is a live non-console process -> must be counted.
+        set.insert(std::process::id());
+        assert_eq!(count_non_console_helpers(&set), 1);
     }
 
     #[test]
