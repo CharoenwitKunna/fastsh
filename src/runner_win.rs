@@ -58,7 +58,18 @@ const IOCP_KEY_STDOUT: usize = 2;
 const IOCP_KEY_STDERR: usize = 3;
 const IOCP_KEY_ABORT: usize = 4;
 
-const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+
+/// When a bounded pipe capture truncates a valid UTF-8 stream mid-codepoint,
+/// drop the trailing incomplete 1-3 byte sequence so `decode_vec_smart` stays
+/// in UTF-8 mode instead of triggering whole-buffer legacy-fallback mojibake.
+pub(crate) fn trim_truncated_utf8_tail(buf: &mut Vec<u8>) {
+    if let Err(err) = std::str::from_utf8(buf) {
+        if err.error_len().is_none() {
+            buf.truncate(err.valid_up_to());
+        }
+    }
+}
 const MAX_WIN32_CMDLINE_UTF16: usize = 32_767;
 const MAX_CMD_EXE_CHARS: usize = 8_191;
 
@@ -1111,7 +1122,13 @@ impl PipeSink {
 
     pub(crate) fn take_bytes(&mut self) -> Vec<u8> {
         match self {
-            Self::Capped { buf, .. } => std::mem::take(buf),
+            Self::Capped { buf, truncated, .. } => {
+                let mut out = std::mem::take(buf);
+                if *truncated {
+                    trim_truncated_utf8_tail(&mut out);
+                }
+                out
+            }
             Self::Stream(_) => Vec::new(),
         }
     }
@@ -2279,6 +2296,12 @@ mod tests {
         sink.push(b"67890");
         assert!(sink.was_truncated());
         assert_eq!(sink.take_bytes(), b"12345678");
+
+        // External PipeSink also trims an incomplete trailing UTF-8 sequence when truncated.
+        let mut utf8_sink = PipeSink::capped(3);
+        utf8_sink.push("a日".as_bytes());
+        assert!(utf8_sink.was_truncated());
+        assert_eq!(utf8_sink.take_bytes(), b"a");
     }
 
     #[test]

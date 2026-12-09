@@ -3586,4 +3586,36 @@ mod tests {
         assert!(!exec::is_readonly_external("go", &os(&["env", "-u", "GOPROXY"])));
         assert!(!exec::is_readonly_external("dotnet", &os(&["build"])));
     }
+
+    #[tokio::test]
+    async fn inprocess_capture_capped_at_max_pipe_bytes_intermediate_uncapped() {
+        use std::io::Write as _;
+
+        let base = std::env::temp_dir().join(format!("fastsh_cap_capture_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cap = crate::runner_win::MAX_PIPE_CAPTURE_BYTES;
+        let big_len = 18 * 1024 * 1024 + 1;
+        {
+            let mut f = fs::File::create(base.join("big.txt")).unwrap();
+            f.write_all(&vec![b'a'; big_len]).unwrap();
+        }
+        let cwd = base.to_string_lossy().into_owned();
+
+        let direct = run_command("cat big.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(direct.exit_code, 0, "stderr: {}", direct.stderr);
+        assert_eq!(direct.stdout.len(), cap);
+        assert!(direct.stdout.bytes().all(|b| b == b'a'));
+
+        let deno = run_command("cat big.txt; echo END", Some(&cwd), None).await.unwrap();
+        assert_eq!(deno.exit_code, 0, "stderr: {}", deno.stderr);
+        assert_eq!(deno.stdout.len(), cap);
+        assert!(deno.stdout.bytes().all(|b| b == b'a'));
+
+        let piped = run_command("cat big.txt | wc -c", Some(&cwd), None).await.unwrap();
+        assert_eq!(piped.exit_code, 0, "stderr: {}", piped.stderr);
+        assert_eq!(piped.stdout.trim(), big_len.to_string());
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
