@@ -2164,6 +2164,7 @@ fn direct_run_output(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn try_direct_builtin(
     list: &SequentialList,
     cwd: &Path,
