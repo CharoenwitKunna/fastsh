@@ -458,6 +458,13 @@ fn render_rule_content(
             "`mcp__fastsh__session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
             "built-in `bash`/`powershell`/`pwsh`",
         )
+    } else if always_on_frontmatter {
+        (
+            "`call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`",
+            "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"run_batch\")`",
+            "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"session\", Arguments={action:\"start\", wait_for:\"READY\"|\"port:3000\"})`",
+            "PowerShell (`run_command`)",
+        )
     } else {
         (
             "`run`, `run_batch`, `session`",
@@ -488,6 +495,11 @@ fn render_rule_content(
     out.push_str(
         "- If `fastsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n",
     );
+    if always_on_frontmatter {
+        out.push_str(
+            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` (or `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\" run \"<cmd>\"`) instead of writing raw PowerShell.\n",
+        );
+    }
     if include_allow_shell {
         out.push_str(
             "- Include `# allow-shell` only when an interactive TTY, host-only shell environment variable, or immediate native-shell fallback is required while enforcement hooks are active.\n",
@@ -635,7 +647,7 @@ fn deny_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => serde_json::to_string(&json!({
             "decision": "deny",
-            "reason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in run_command. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required."
+            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` (or `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\" run \"<cmd>\"`). Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required."
         }))
         .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
         HookHost::ClaudeCode | HookHost::Zcode => serde_json::to_string(&json!({
@@ -669,13 +681,23 @@ fn is_hook_host_configured(host: HookHost, homes: &HomePaths) -> bool {
         .any(|t| t.id == target_id && t.detected && is_target_configured(&t))
 }
 
+fn is_direct_fastsh_cli_invocation(low: &str) -> bool {
+    let s = low.strip_prefix('&').map(str::trim_start).unwrap_or(low);
+    let rest = s
+        .strip_prefix("fastsh")
+        .or_else(|| s.strip_prefix("\"fastsh\""))
+        .or_else(|| s.strip_prefix("'fastsh'"));
+    matches!(rest.and_then(|r| r.as_bytes().first()), Some(b' ' | b'\t'))
+}
+
 fn should_allow_native_shell(cmd: &str, is_daemon: bool) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() || is_daemon {
         return true;
     }
     let low = trimmed.to_ascii_lowercase();
-    NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
+    is_direct_fastsh_cli_invocation(&low)
+        || NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
 }
 
 fn evaluate_pre_tool_use_hook_with_homes(
@@ -5421,5 +5443,31 @@ model:
         assert!(run_install_opts(true, None, false, true, None, Some("../evil")).is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_rule_and_hook_support_subagents_and_fastsh_cli_fallback() {
+        let agy_rule = render_rule_content(true, false, true);
+        assert!(agy_rule.contains("call_mcp_tool"), "{agy_rule}");
+        assert!(agy_rule.contains("ServerName: \"fastsh\""), "{agy_rule}");
+        assert!(agy_rule.contains("EnableMCPTools: true"), "{agy_rule}");
+        assert!(agy_rule.contains("fastsh run"), "{agy_rule}");
+
+        let claude_rule = render_rule_content(false, true, true);
+        assert!(!claude_rule.contains("EnableMCPTools"), "{claude_rule}");
+
+        let deny = deny_json(HookHost::Antigravity);
+        assert!(deny.contains("call_mcp_tool"), "{deny}");
+        assert!(deny.contains("fastsh run"), "{deny}");
+
+        assert!(should_allow_native_shell("fastsh run \"rg foo src\"", false));
+        assert!(should_allow_native_shell("& fastsh run \"echo ok\"", false));
+        assert!(should_allow_native_shell("\"fastsh\" doctor", false));
+        assert!(should_allow_native_shell(
+            "& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\" run \"echo ok\"",
+            false
+        ));
+        assert!(!should_allow_native_shell("echo fastsh", false));
+        assert!(!should_allow_native_shell("Get-ChildItem", false));
     }
 }
