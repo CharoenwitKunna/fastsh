@@ -2824,8 +2824,15 @@ fn parts_have_nested_bash_rewrite(parts: &[WordPart]) -> bool {
     })
 }
 
+fn text_has_dot_glob(s: &str) -> bool {
+    s.split(['/', '\\']).any(|seg| {
+        seg.starts_with('.') && seg.chars().any(|c| matches!(c, '?' | '*' | '['))
+    })
+}
+
 fn word_needs_bash_eval(w: &parser::Word) -> bool {
     w.parts().iter().any(|p| match p {
+        WordPart::Text(s) => text_has_dot_glob(s),
         WordPart::Quoted(inner) => parts_contain_expansion(inner),
         WordPart::Command(sub) => {
             is_param_subst_list(sub).is_some()

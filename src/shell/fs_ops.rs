@@ -1693,6 +1693,25 @@ pub(super) struct GuardedRmCommand {
     pub ctx: ExecCtx,
 }
 
+/// Returns `Some(".")` or `Some("..")` if `raw`'s final lexical path segment
+/// (ignoring trailing separators and any leading Windows drive prefix like `C:`)
+/// is `.` or `..`.
+fn trailing_dot_component(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    let bytes = trimmed.as_bytes();
+    let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        &trimmed[2..]
+    } else {
+        trimmed
+    };
+    let last = without_drive.rsplit(['/', '\\']).next().unwrap_or(without_drive);
+    match last {
+        "." => Some("."),
+        ".." => Some(".."),
+        _ => None,
+    }
+}
+
 pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
     let parsed = match PosixArgParser::parse("rm", RM_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -1708,6 +1727,20 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let mut code = 0;
     let mut err = String::new();
     for raw in paths {
+        if raw.is_empty() {
+            if !force {
+                err.push_str("rm: cannot remove '': No such file or directory\n");
+                code = 1;
+            }
+            continue;
+        }
+        if trailing_dot_component(&raw).is_some() {
+            err.push_str(&format!(
+                "rm: refusing to remove '.' or '..' directory: skipping '{raw}'\n"
+            ));
+            code = 1;
+            continue;
+        }
         let clean = match ctx.resolve_path(cwd, &raw, PathAccess::Unlink) {
             Ok(c) => c,
             Err(msg) => {
@@ -1716,6 +1749,11 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
+        if clean.parent().is_none() {
+            err.push_str(&format!("rm: refusing to remove root directory '{raw}'\n"));
+            code = 1;
+            continue;
+        }
         if let Some(ref root_dir) = ctx.root {
             if path_starts_with_ci(root_dir, &clean) && path_starts_with_ci(&clean, root_dir) {
                 err.push_str("[blocked by --root: cannot delete root directory]\n");
@@ -1985,6 +2023,13 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         return (1, String::new(), "mv: missing file operand\n".to_string());
     }
     let dst_raw = paths.pop().unwrap();
+    if dst_raw.is_empty() {
+        return (
+            1,
+            String::new(),
+            "mv: cannot stat '': No such file or directory\n".to_string(),
+        );
+    }
     let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
@@ -1995,6 +2040,18 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let mut code = 0;
     let mut err = String::new();
     for src_raw in &paths {
+        if src_raw.is_empty() {
+            err.push_str("mv: cannot stat '': No such file or directory\n");
+            code = 1;
+            continue;
+        }
+        if trailing_dot_component(src_raw).is_some() {
+            err.push_str(&format!(
+                "mv: refusing to move '.' or '..' directory: skipping '{src_raw}'\n"
+            ));
+            code = 1;
+            continue;
+        }
         let src = match ctx.resolve_path(cwd, src_raw, PathAccess::Unlink) {
             Ok(p) => p,
             Err(msg) => {

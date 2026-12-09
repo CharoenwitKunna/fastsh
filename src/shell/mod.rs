@@ -3886,4 +3886,94 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn rm_and_mv_refuse_dot_dotdot_empty_and_root_and_dot_globs_match_dotfiles() {
+        let base = std::env::temp_dir().join(format!("fastsh-rm-dots-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("a").join("b")).unwrap();
+        fs::create_dir_all(base.join("keep")).unwrap();
+        fs::create_dir_all(base.join("c")).unwrap();
+        fs::write(base.join("a").join("p.txt"), "parent\n").unwrap();
+        fs::write(base.join("keep").join("k.txt"), "safe\n").unwrap();
+        fs::write(base.join("c").join(".secret"), "dot\n").unwrap();
+        fs::write(base.join("c").join("stay.txt"), "stay\n").unwrap();
+        let cwd_root = base.to_string_lossy().to_string();
+        let cwd_b = base.join("a").join("b").to_string_lossy().to_string();
+        let cwd_c = base.join("c").to_string_lossy().to_string();
+
+        // Case 1 (Issue #43): rm -rf .. / . / ./ / sub/.. / empty / drive root must all refuse and keep parent intact
+        for cmd in [
+            "rm -rf ..",
+            "rm -rf .",
+            "rm -rf ../",
+            "rm -rf ./",
+            "rm -rf ../b/..",
+        ] {
+            let r = run_command(cmd, Some(&cwd_b), None).await.unwrap();
+            assert_eq!(r.exit_code, 1, "{cmd}: stdout={} stderr={}", r.stdout, r.stderr);
+            assert!(
+                r.stderr.contains("refusing to remove '.' or '..' directory"),
+                "{cmd}: stderr={}",
+                r.stderr
+            );
+        }
+        assert!(base.join("a").join("p.txt").is_file(), "parent file must survive rm -rf ..");
+        assert!(base.join("a").join("b").is_dir(), "cwd must survive rm -rf .");
+
+        // Under --root, parent inside root is also protected against `rm -rf ..`
+        let r_rooted = run_command_with_root("rm -rf ..", Some(&cwd_b), None, Some(&base))
+            .await
+            .unwrap();
+        assert_eq!(r_rooted.exit_code, 1);
+        assert!(r_rooted.stderr.contains("refusing to remove '.' or '..' directory"));
+        assert!(base.join("a").join("p.txt").is_file());
+
+        // Empty operand must never resolve to cwd and delete it
+        let r_empty_f = run_command("rm -rf ''", Some(&cwd_b), None).await.unwrap();
+        assert_eq!(r_empty_f.exit_code, 0, "stderr={}", r_empty_f.stderr);
+        assert!(base.join("a").join("b").is_dir());
+        let r_empty = run_command("rm ''", Some(&cwd_b), None).await.unwrap();
+        assert_eq!(r_empty.exit_code, 1);
+
+        // Drive root refusal even without --root
+        let r_drive = run_command("rm -rf C:/", Some(&cwd_b), None).await.unwrap();
+        assert_eq!(r_drive.exit_code, 1);
+        assert!(r_drive.stderr.contains("refusing to remove root directory"));
+
+        // Sibling `mv` also refuses `.` and `..`
+        let r_mv = run_command("mv .. keep", Some(&cwd_b), None).await.unwrap();
+        assert_eq!(r_mv.exit_code, 1);
+        assert!(r_mv.stderr.contains("refusing to move '.' or '..' directory"));
+
+        // Dotfile glob `.s*` matches `.secret`, while `*` still hides dotfiles
+        let r_glob_dot = run_command("echo .s*", Some(&cwd_c), None).await.unwrap();
+        assert_eq!(r_glob_dot.exit_code, 0, "stderr={}", r_glob_dot.stderr);
+        assert_eq!(r_glob_dot.stdout.trim(), ".secret");
+        let r_glob_star = run_command("echo *", Some(&cwd_c), None).await.unwrap();
+        assert_eq!(r_glob_star.stdout.trim(), "stay.txt");
+
+        // Case 2 (Issue #43): `rm -rf .*` removes `.secret`, refuses `.` and `..` (exit 1), keeps stay.txt & parent keep/k.txt
+        let r_dotstar = run_command("rm -rf .*", Some(&cwd_c), None).await.unwrap();
+        assert_eq!(r_dotstar.exit_code, 1, "stderr={}", r_dotstar.stderr);
+        assert!(
+            r_dotstar.stderr.contains("refusing to remove '.' or '..' directory"),
+            "stderr={}",
+            r_dotstar.stderr
+        );
+        assert!(!base.join("c").join(".secret").exists(), ".secret should be removed by rm -rf .*");
+        assert!(base.join("c").join("stay.txt").is_file(), "non-dotfile must remain");
+        assert!(base.join("keep").join("k.txt").is_file(), "parent sibling must survive rm -rf .*");
+
+        // And in an empty directory, `rm -rf .*` deletes nothing and exits 1
+        let empty_dir = base.join("empty");
+        fs::create_dir_all(&empty_dir).unwrap();
+        let cwd_empty = empty_dir.to_string_lossy().to_string();
+        let r_empty_dot = run_command("rm -rf .*", Some(&cwd_empty), None).await.unwrap();
+        assert_eq!(r_empty_dot.exit_code, 1);
+        assert!(empty_dir.is_dir());
+        assert!(base.join("keep").join("k.txt").is_file());
+        let _ = cwd_root;
+        let _ = fs::remove_dir_all(&base);
+    }
 }

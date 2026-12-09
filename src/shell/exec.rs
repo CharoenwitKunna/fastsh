@@ -1387,6 +1387,17 @@ fn expand_unquoted_glob(
     } else {
         current_text.clone()
     };
+    let mut has_glob_seg = false;
+    let mut all_glob_segs_dot = true;
+    for seg in pattern_text.split(['/', '\\']) {
+        if seg.chars().any(|c| matches!(c, '?' | '*' | '[')) {
+            has_glob_seg = true;
+            if !seg.starts_with('.') {
+                all_glob_segs_dot = false;
+                break;
+            }
+        }
+    }
     let pattern = if is_abs {
         pattern_text
     } else {
@@ -1395,7 +1406,10 @@ fn expand_unquoted_glob(
     let opts = glob::MatchOptions {
         case_sensitive: false,
         require_literal_separator: true,
-        require_literal_leading_dot: true,
+        // `glob 0.3.4` drops all dotfiles whenever `require_literal_leading_dot` is true, even for
+        // patterns that explicitly start with `.` (like `.*` or `.g*`). Disable it only when every
+        // glob segment explicitly begins with `.`.
+        require_literal_leading_dot: !(has_glob_seg && all_glob_segs_dot),
     };
     match glob::glob_with(&pattern, opts) {
         Ok(paths) => {
@@ -1415,7 +1429,13 @@ fn expand_unquoted_glob(
                     .into_iter()
                     .map(|p| {
                         p.strip_prefix(cwd)
-                            .map(|rel| rel.to_path_buf().into_os_string())
+                            .map(|rel| {
+                                if rel.as_os_str().is_empty() {
+                                    OsString::from(".")
+                                } else {
+                                    rel.to_path_buf().into_os_string()
+                                }
+                            })
                             .unwrap_or_else(|_| p.into_os_string())
                     })
                     .collect())
