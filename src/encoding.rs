@@ -1561,10 +1561,16 @@ mod tests {
         assert_eq!(r_list.exit_code, 0);
         assert!(r_list.stdout.contains("shift_jis"));
 
-        let r_bad = crate::shell::run_command("iconv --unknown-flag", Some(&cwd_str), Some(5000))
-            .await
-            .unwrap();
+        let r_bad = crate::shell::run_command_with_root(
+            "iconv --unknown-flag",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
         assert_eq!(r_bad.exit_code, 2);
+        assert!(r_bad.stderr.contains("unsupported flag '--unknown-flag'"));
 
         crate::workspace_cache::global().unwatch_root(&base);
         let _ = std::fs::remove_dir_all(&base);
