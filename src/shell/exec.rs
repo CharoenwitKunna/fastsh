@@ -37,8 +37,8 @@ use crate::web;
 use crate::workspace_cache;
 
 use super::fence::{
-    blocked_root_err, canonicalize_clean, check_path_within_root_access, normalize_windows_path,
-    resolve_arg_path, resolve_cwd, ExecCtx, PathAccess,
+    blocked_root_err, canonicalize_clean, check_path_within_root_access, is_reparse_or_symlink,
+    normalize_windows_path, resolve_arg_path, resolve_cwd, ExecCtx, PathAccess,
 };
 use super::fs_ops::{
     arg_strings, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync, run_mkdir_sync,
@@ -950,7 +950,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     ),
     BuiltinSpec::full(
         "test",
-        Some(|c, _, _| c.root.as_ref().map(|_| Rc::new(GuardedTestCommand { ctx: c.clone() }) as Rc<dyn ShellCommand>)),
+        Some(|c, _, _| Some(Rc::new(GuardedTestCommand { ctx: c.clone() }) as Rc<dyn ShellCommand>)),
         d_test,
         DirectTier::None,
         false,
@@ -986,7 +986,7 @@ pub fn is_builtin_name(name: &str) -> bool {
 pub(super) fn is_control_flow_builtin(name: &str, has_root: bool) -> bool {
     match lookup_builtin(name) {
         Some(spec) => {
-            if matches!(spec.name, "export" | "test") {
+            if spec.name == "export" {
                 !has_root
             } else {
                 spec.deno_factory.is_none()
@@ -1442,6 +1442,7 @@ fn execute_sub_raw<'a>(
 ) -> LocalBoxFuture<'a, Result<OsString, String>> {
     Box::pin(async move {
         let mut list = sub;
+        uppercase_var_names(&mut list);
         rewrite_shell_words_into(&mut list, table);
         rewrite_dynamic_commands(&mut list);
         let (stdout_r, stdout_w) = pipe();
@@ -2310,7 +2311,13 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
     match op {
         "-n" => Ok(!arg.is_empty()),
         "-z" => Ok(arg.is_empty()),
-        "-e" | "-f" | "-d" | "-s" => {
+        "-L" | "-h" => {
+            // Use `Unlink` so `--root` checks the link's parent without dereferencing the final link.
+            let resolved = ctx.resolve_path(cwd, arg, PathAccess::Unlink)?;
+            let meta = std::fs::symlink_metadata(&resolved).ok();
+            Ok(meta.is_some_and(|m| is_reparse_or_symlink(&m)))
+        }
+        "-e" | "-f" | "-d" | "-s" | "-r" | "-w" | "-x" => {
             let resolved = ctx.resolve_path(cwd, arg, PathAccess::Read)?;
             let meta = std::fs::metadata(&resolved).ok();
             Ok(match op {
@@ -2318,6 +2325,22 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
                 "-f" => meta.is_some_and(|m| m.is_file()),
                 "-d" => meta.is_some_and(|m| m.is_dir()),
                 "-s" => meta.is_some_and(|m| m.len() > 0),
+                "-r" => meta.is_some(),
+                "-w" => meta.is_some_and(|m| m.is_dir() || !m.permissions().readonly()),
+                "-x" => meta.is_some_and(|m| {
+                    if m.is_dir() {
+                        return true;
+                    }
+                    resolved
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| {
+                            matches!(
+                                e.to_ascii_lowercase().as_str(),
+                                "exe" | "cmd" | "bat" | "com" | "ps1" | "sh"
+                            )
+                        })
+                }),
                 _ => unreachable!(),
             })
         }
@@ -2327,7 +2350,7 @@ fn eval_test_unary(op: &str, arg: &str, cwd: &Path, ctx: &ExecCtx) -> Result<boo
 
 fn eval_test_binary(lhs: &str, op: &str, rhs: &str) -> Result<bool, String> {
     match op {
-        "=" => Ok(lhs == rhs),
+        "=" | "==" => Ok(lhs == rhs),
         "!=" => Ok(lhs != rhs),
         "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge" => {
             let l: i64 = lhs

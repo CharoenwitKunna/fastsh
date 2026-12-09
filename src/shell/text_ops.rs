@@ -645,22 +645,65 @@ impl ShellCommand for SedCommand {
 }
 
 #[derive(Clone)]
+enum SedEndpoint {
+    Line(usize),
+    Last,
+    Regex(grep_regex::RegexMatcher),
+}
+
+impl SedEndpoint {
+    fn matches(&self, lnum: usize, total_lines: usize, line: &str) -> bool {
+        match self {
+            Self::Line(n) => lnum == *n,
+            Self::Last => lnum == total_lines,
+            Self::Regex(m) => m.is_match(line.as_bytes()).unwrap_or(false),
+        }
+    }
+
+    fn matches_end(&self, lnum: usize, total_lines: usize, line: &str) -> bool {
+        match self {
+            Self::Line(n) => lnum >= *n,
+            Self::Last => lnum == total_lines,
+            Self::Regex(m) => m.is_match(line.as_bytes()).unwrap_or(false),
+        }
+    }
+}
+
 enum SedAddr {
     All,
     Line(usize),
     Last,
     Range(usize, Option<usize>),
     Regex(grep_regex::RegexMatcher),
+    Span(SedEndpoint, SedEndpoint),
 }
 
 impl SedAddr {
-    fn matches(&self, lnum: usize, total_lines: usize, line: &str) -> bool {
+    fn matches(&self, lnum: usize, total_lines: usize, line: &str, active: &mut bool) -> bool {
         match self {
             Self::All => true,
             Self::Line(n) => lnum == *n,
             Self::Last => lnum == total_lines,
             Self::Range(start, end) => lnum >= *start && end.map(|e| lnum <= e).unwrap_or(true),
             Self::Regex(m) => m.is_match(line.as_bytes()).unwrap_or(false),
+            Self::Span(start_ep, end_ep) => {
+                if !*active {
+                    if start_ep.matches(lnum, total_lines, line) {
+                        // POSIX: numeric end <= current line ends immediately; regex end starts checking on next line.
+                        let end_now = matches!(end_ep, SedEndpoint::Line(n) if lnum >= *n)
+                            || (matches!(end_ep, SedEndpoint::Last) && lnum == total_lines);
+                        *active = !end_now;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    if end_ep.matches_end(lnum, total_lines, line) {
+                        *active = false;
+                    }
+                    true
+                }
+            }
         }
     }
 }
@@ -668,10 +711,12 @@ impl SedAddr {
 enum SedAction {
     Print,
     Delete,
+    Quit,
     Sub {
         matcher: grep_regex::RegexMatcher,
         repl: String,
         global: bool,
+        nth: Option<usize>,
         print_on_match: bool,
     },
 }
@@ -679,6 +724,77 @@ enum SedAction {
 struct SedRule {
     addr: SedAddr,
     action: SedAction,
+}
+
+fn parse_sed_regex_addr<'a>(
+    s: &'a str,
+    extended: bool,
+    last_regex: &mut Option<String>,
+) -> Result<(grep_regex::RegexMatcher, &'a str), String> {
+    let rest_after_slash = s
+        .strip_prefix('/')
+        .ok_or_else(|| "sed: expected '/' for regex address".to_string())?;
+    let mut pat = String::new();
+    let mut chars = rest_after_slash.char_indices();
+    let mut end_idx = None;
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\\' {
+            if let Some((_, next_ch)) = chars.next() {
+                if next_ch != '/' {
+                    pat.push('\\');
+                }
+                pat.push(next_ch);
+            }
+        } else if ch == '/' {
+            end_idx = Some(idx + 1);
+            break;
+        } else {
+            pat.push(ch);
+        }
+    }
+    let end = end_idx.ok_or("sed: unterminated regex address")?;
+    let effective_pat = if pat.is_empty() {
+        last_regex
+            .clone()
+            .ok_or_else(|| "sed: no previous regular expression".to_string())?
+    } else {
+        let ere = if extended {
+            pat.clone()
+        } else {
+            bre_to_ere_parens(&pat)
+        };
+        *last_regex = Some(ere.clone());
+        ere
+    };
+    let matcher = RegexMatcherBuilder::new()
+        .build(&effective_pat)
+        .map_err(|e| format!("sed: invalid address regex '{effective_pat}': {e}"))?;
+    Ok((matcher, rest_after_slash[end..].trim_start()))
+}
+
+fn parse_sed_endpoint<'a>(
+    s: &'a str,
+    extended: bool,
+    last_regex: &mut Option<String>,
+) -> Result<Option<(SedEndpoint, &'a str)>, String> {
+    let trimmed = s.trim_start();
+    if trimmed.starts_with('/') {
+        let (m, rest) = parse_sed_regex_addr(trimmed, extended, last_regex)?;
+        return Ok(Some((SedEndpoint::Regex(m), rest)));
+    }
+    if let Some(rest) = trimmed.strip_prefix('$') {
+        return Ok(Some((SedEndpoint::Last, rest.trim_start())));
+    }
+    let num_end = trimmed
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(trimmed.len());
+    if num_end > 0 {
+        let n: usize = trimmed[..num_end]
+            .parse()
+            .map_err(|_| "sed: invalid line number".to_string())?;
+        return Ok(Some((SedEndpoint::Line(n), trimmed[num_end..].trim_start())));
+    }
+    Ok(None)
 }
 
 fn parse_sed_addr_prefix<'a>(
@@ -690,79 +806,26 @@ fn parse_sed_addr_prefix<'a>(
     if trimmed.is_empty() {
         return Err("empty sed command".to_string());
     }
-    if let Some(rest_after_slash) = trimmed.strip_prefix('/') {
-        let mut pat = String::new();
-        let mut chars = rest_after_slash.char_indices();
-        let mut end_idx = None;
-        while let Some((idx, ch)) = chars.next() {
-            if ch == '\\' {
-                if let Some((_, next_ch)) = chars.next() {
-                    if next_ch != '/' {
-                        pat.push('\\');
-                    }
-                    pat.push(next_ch);
-                }
-            } else if ch == '/' {
-                end_idx = Some(idx + 1);
-                break;
-            } else {
-                pat.push(ch);
-            }
-        }
-        let end = end_idx.ok_or("sed: unterminated regex address")?;
-        let effective_pat = if pat.is_empty() {
-            last_regex
-                .clone()
-                .ok_or_else(|| "sed: no previous regular expression".to_string())?
-        } else {
-            let ere = if extended {
-                pat.clone()
-            } else {
-                bre_to_ere_parens(&pat)
-            };
-            *last_regex = Some(ere.clone());
-            ere
-        };
-        let matcher = RegexMatcherBuilder::new()
-            .build(&effective_pat)
-            .map_err(|e| format!("sed: invalid address regex '{effective_pat}': {e}"))?;
-        return Ok((SedAddr::Regex(matcher), rest_after_slash[end..].trim_start()));
-    }
-
-    if let Some(rest) = trimmed.strip_prefix('$') {
-        return Ok((SedAddr::Last, rest.trim_start()));
-    }
-
-    let num_end = trimmed
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(trimmed.len());
-    if num_end == 0 {
+    let Some((first_ep, rest)) = parse_sed_endpoint(trimmed, extended, last_regex)? else {
         return Ok((SedAddr::All, trimmed));
-    }
-    let start_n: usize = trimmed[..num_end]
-        .parse()
-        .map_err(|_| "sed: invalid line number".to_string())?;
-    let rest = trimmed[num_end..].trim_start();
+    };
     if let Some(after_comma) = rest.strip_prefix(',') {
-        let after_comma = after_comma.trim_start();
-        if let Some(rem) = after_comma.strip_prefix('$') {
-            return Ok((SedAddr::Range(start_n, None), rem.trim_start()));
-        }
-        let end_digits = after_comma
-            .find(|c: char| !c.is_ascii_digit())
-            .unwrap_or(after_comma.len());
-        if end_digits == 0 {
+        let Some((second_ep, rem)) = parse_sed_endpoint(after_comma, extended, last_regex)? else {
             return Err("sed: invalid range end".to_string());
-        }
-        let end_n: usize = after_comma[..end_digits]
-            .parse()
-            .map_err(|_| "sed: invalid range end".to_string())?;
-        return Ok((
-            SedAddr::Range(start_n, Some(end_n)),
-            after_comma[end_digits..].trim_start(),
-        ));
+        };
+        let addr = match (first_ep, second_ep) {
+            (SedEndpoint::Line(a), SedEndpoint::Line(b)) => SedAddr::Range(a, Some(b)),
+            (SedEndpoint::Line(a), SedEndpoint::Last) => SedAddr::Range(a, None),
+            (a, b) => SedAddr::Span(a, b),
+        };
+        return Ok((addr, rem));
     }
-    Ok((SedAddr::Line(start_n), rest))
+    let addr = match first_ep {
+        SedEndpoint::Line(n) => SedAddr::Line(n),
+        SedEndpoint::Last => SedAddr::Last,
+        SedEndpoint::Regex(m) => SedAddr::Regex(m),
+    };
+    Ok((addr, rest))
 }
 
 fn parse_delimited_part(s: &str, delim: char) -> Result<(String, &str), String> {
@@ -852,6 +915,13 @@ fn parse_sed_script(
                 });
                 rem = &cmd_rest[1..];
             }
+            'q' => {
+                rules.push(SedRule {
+                    addr,
+                    action: SedAction::Quit,
+                });
+                rem = &cmd_rest[1..];
+            }
             's' => {
                 let after_s = &cmd_rest[1..];
                 let delim = after_s
@@ -862,20 +932,43 @@ fn parse_sed_script(
                 let (pat, after_pat) = parse_delimited_part(after_d1, delim)?;
                 let (repl, after_repl) = parse_delimited_part(after_pat, delim)?;
                 let flag_end = after_repl
-                    .find(|c: char| !c.is_ascii_alphabetic())
+                    .find(|c: char| !c.is_ascii_alphanumeric())
                     .unwrap_or(after_repl.len());
                 let flags = &after_repl[..flag_end];
                 let mut global = false;
                 let mut case_insensitive = false;
                 let mut print_on_match = false;
+                let mut nth_digits = String::new();
+                let mut digits_closed = false;
                 for f in flags.chars() {
-                    match f {
-                        'g' => global = true,
-                        'i' | 'I' => case_insensitive = true,
-                        'p' => print_on_match = true,
-                        other => return Err(format!("sed: unsupported s-flag '{other}'")),
+                    if f.is_ascii_digit() {
+                        if digits_closed {
+                            return Err(format!("sed: multiple occurrence counts in s-flags '{flags}'"));
+                        }
+                        nth_digits.push(f);
+                    } else {
+                        if !nth_digits.is_empty() {
+                            digits_closed = true;
+                        }
+                        match f {
+                            'g' => global = true,
+                            'i' | 'I' => case_insensitive = true,
+                            'p' => print_on_match = true,
+                            other => return Err(format!("sed: unsupported s-flag '{other}'")),
+                        }
                     }
                 }
+                let nth = if nth_digits.is_empty() {
+                    None
+                } else {
+                    let n: usize = nth_digits
+                        .parse()
+                        .map_err(|_| format!("sed: invalid occurrence count '{nth_digits}'"))?;
+                    if n == 0 {
+                        return Err("sed: occurrence count must be >= 1".to_string());
+                    }
+                    Some(n)
+                };
                 let regex_pat = if pat.is_empty() {
                     last_regex
                         .clone()
@@ -899,6 +992,7 @@ fn parse_sed_script(
                         matcher,
                         repl,
                         global,
+                        nth,
                         print_on_match,
                     },
                 });
@@ -945,6 +1039,7 @@ fn apply_sed_sub(
     matcher: &grep_regex::RegexMatcher,
     repl: &str,
     global: bool,
+    nth: Option<usize>,
 ) -> (String, bool) {
     let Ok(mut caps) = matcher.new_captures() else {
         return (line.to_string(), false);
@@ -952,6 +1047,7 @@ fn apply_sed_sub(
     let mut out = Vec::with_capacity(line.len());
     let mut last_end = 0usize;
     let mut matched = false;
+    let mut occurrence = 0usize;
     let bytes = line.as_bytes();
 
     let _ = matcher.captures_iter(bytes, &mut caps, |c| {
@@ -961,11 +1057,21 @@ fn apply_sed_sub(
         if full.start() < last_end || full.end() > bytes.len() {
             return false;
         }
-        matched = true;
-        out.extend_from_slice(&bytes[last_end..full.start()]);
-        out.extend_from_slice(expand_sed_replacement(repl, bytes, c).as_bytes());
-        last_end = full.end();
-        global
+        occurrence += 1;
+        let should_replace = match nth {
+            Some(n) if global => occurrence >= n,
+            Some(n) => occurrence == n,
+            None => true,
+        };
+        if should_replace {
+            matched = true;
+            out.extend_from_slice(&bytes[last_end..full.start()]);
+            out.extend_from_slice(expand_sed_replacement(repl, bytes, c).as_bytes());
+            last_end = full.end();
+            global
+        } else {
+            true
+        }
     });
 
     if !matched {
@@ -1030,12 +1136,17 @@ pub(super) fn run_sed_sync(
     let apply_lines = |lines: Vec<String>, eol: &str, trailing_nl: bool| -> String {
         let total = lines.len();
         let mut out = String::new();
+        let mut range_active = vec![false; rules.len()];
         for (idx, raw_line) in lines.into_iter().enumerate() {
             let lnum = idx + 1;
             let mut line = raw_line;
             let mut deleted = false;
-            for rule in &rules {
-                if !rule.addr.matches(lnum, total, &line) {
+            let mut quit = false;
+            for (rule_idx, rule) in rules.iter().enumerate() {
+                if !rule
+                    .addr
+                    .matches(lnum, total, &line, &mut range_active[rule_idx])
+                {
                     continue;
                 }
                 match &rule.action {
@@ -1047,13 +1158,19 @@ pub(super) fn run_sed_sync(
                         deleted = true;
                         break;
                     }
+                    SedAction::Quit => {
+                        quit = true;
+                        break;
+                    }
                     SedAction::Sub {
                         matcher,
                         repl,
                         global,
+                        nth,
                         print_on_match,
                     } => {
-                        let (new_line, changed) = apply_sed_sub(&line, matcher, repl, *global);
+                        let (new_line, changed) =
+                            apply_sed_sub(&line, matcher, repl, *global, *nth);
                         line = new_line;
                         if changed && *print_on_match {
                             out.push_str(&line);
@@ -1067,6 +1184,9 @@ pub(super) fn run_sed_sync(
                 if lnum < total || trailing_nl {
                     out.push_str(eol);
                 }
+            }
+            if quit {
+                break;
             }
         }
         out

@@ -1145,7 +1145,16 @@ fn resolve_session_command(
                 Sequence::Pipeline(p) => {
                     if !p.negated {
                         if let PipelineInner::Command(c) = &p.inner {
-                            if c.redirect.is_none() {
+                            if c.redirect.is_some() {
+                                if let CommandInner::Simple(s) = &c.inner {
+                                    if !s.env_vars.is_empty() {
+                                        return Err(
+                                            "session command combines inline `KEY=VAL` env assignments with shell redirection (not supported by cmd.exe fallback); pass env vars without redirection (stdout/stderr are already captured by session)"
+                                                .to_string(),
+                                        );
+                                    }
+                                }
+                            } else {
                                 if let CommandInner::Simple(s) = &c.inner {
                                     if s.args.is_empty() {
                                         if !s.env_vars.is_empty() {
@@ -1981,5 +1990,53 @@ mod tests {
             leftover.is_empty(),
             "doctor left behind temp fixture(s): {leftover:?}"
         );
+    }
+
+    #[test]
+    fn wait_for_respects_start_cursor_and_cancel_and_rejects_env_with_redirect() {
+        let shared = Arc::new((
+            Mutex::new(SessionOutputState {
+                buf: VecDeque::new(),
+                base_offset: 0,
+                exited: false,
+                exit_code: None,
+                stdout_eof: false,
+                stderr_eof: false,
+                generation: 0,
+            }),
+            Condvar::new(),
+        ));
+        {
+            let mut st = lock_unpoisoned(&shared.0);
+            st.push_bytes(b"READY\n");
+        }
+        let cursor_after_old = lock_unpoisoned(&shared.0).end_offset();
+
+        // Pre-existing "READY" before start_cursor must NOT match, and cancel unblocks promptly.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let bg = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(40));
+            cancel_bg.store(true, Ordering::Relaxed);
+        });
+        let spec = parse_wait_for("READY").unwrap();
+        let t0 = Instant::now();
+        let (_, _, _, matched) =
+            wait_for_session_condition(&shared, &spec, 5000, Some(cursor_after_old), Some(&cancel));
+        bg.join().unwrap();
+        assert!(!matched, "stale pre-cursor READY must not match");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "cancellation should exit wait_for well before 5s cap"
+        );
+
+        // Inline KEY=VAL + shell redirect returns a clear error instead of silent cmd.exe failure.
+        let env = runner_win::cached_process_env();
+        let err = match resolve_session_command("FOO=1 echo hi > out.txt", &std::env::temp_dir(), &env)
+        {
+            Err(e) => e,
+            Ok(_) => panic!("KEY=VAL with redirect must error cleanly"),
+        };
+        assert!(err.contains("KEY=VAL"), "got: {err}");
     }
 }
