@@ -338,16 +338,7 @@ impl SessionManager {
         Ok(out)
     }
 
-    #[allow(dead_code)]
-    pub fn start_with_root(
-        &self,
-        cmd: &str,
-        cwd: Option<&str>,
-        root: Option<&Path>,
-    ) -> Result<String, String> {
-        self.start_with_root_opts(cmd, cwd, root, None, None)
-    }
-
+    #[cfg(test)]
     pub fn start_with_root_opts(
         &self,
         cmd: &str,
@@ -595,11 +586,7 @@ impl SessionManager {
         Ok(out)
     }
 
-    #[allow(dead_code)]
-    pub fn read(&self, id: &str, wait_ms: Option<u64>) -> Result<String, String> {
-        self.read_opts(id, wait_ms, None, None)
-    }
-
+    #[cfg(test)]
     pub fn read_opts(
         &self,
         id: &str,
@@ -671,11 +658,12 @@ impl SessionManager {
         Ok(out)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn write(&self, id: &str, input: &str) -> Result<String, String> {
-        self.write_opts(id, input, None, None, None)
+        self.write_opts_cancel(id, input, None, None, None, None)
     }
 
+    #[cfg(test)]
     pub fn write_opts(
         &self,
         id: &str,
@@ -853,6 +841,28 @@ fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
+fn drain_eof_grace<'a>(
+    mut guard: std::sync::MutexGuard<'a, SessionOutputState>,
+    cvar: &Condvar,
+    cancel: Option<&AtomicBool>,
+) -> std::sync::MutexGuard<'a, SessionOutputState> {
+    if guard.exited && !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
+        let drain_dl = Instant::now() + Duration::from_millis(EOF_DRAIN_GRACE_MS);
+        while !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
+            let now = Instant::now();
+            if now >= drain_dl {
+                break;
+            }
+            let (ng, wr) = wait_timeout_unpoisoned(cvar, guard, drain_dl.duration_since(now));
+            guard = ng;
+            if wr.timed_out() {
+                break;
+            }
+        }
+    }
+    guard
+}
+
 fn wait_until_output_or_exit(
     shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
     wait_cap_ms: u64,
@@ -876,21 +886,7 @@ fn wait_until_output_or_exit(
             guard = ng;
         }
     }
-    // If child already exited while pipe reader is closing, give a short drain grace.
-    if guard.exited && !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
-        let drain_dl = Instant::now() + Duration::from_millis(EOF_DRAIN_GRACE_MS);
-        while !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
-            let now = Instant::now();
-            if now >= drain_dl {
-                break;
-            }
-            let (ng, wr) = wait_timeout_unpoisoned(cvar, guard, drain_dl.duration_since(now));
-            guard = ng;
-            if wr.timed_out() {
-                break;
-            }
-        }
-    }
+    let mut guard = drain_eof_grace(guard, cvar, cancel);
     (guard.drain_string(), guard.exited, guard.exit_code, true)
 }
 
@@ -968,21 +964,7 @@ fn wait_for_session_condition(
                     break;
                 }
             }
-            let mut guard = lock_unpoisoned(lock);
-            if guard.exited && !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
-                let drain_dl = Instant::now() + Duration::from_millis(EOF_DRAIN_GRACE_MS);
-                while !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
-                    let now = Instant::now();
-                    if now >= drain_dl {
-                        break;
-                    }
-                    let (ng, wr) = wait_timeout_unpoisoned(cvar, guard, drain_dl.duration_since(now));
-                    guard = ng;
-                    if wr.timed_out() {
-                        break;
-                    }
-                }
-            }
+            let mut guard = drain_eof_grace(lock_unpoisoned(lock), cvar, cancel);
             (guard.drain_string(), guard.exited, guard.exit_code, connected)
         }
         WaitForSpec::Regex(matcher) => {

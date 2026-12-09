@@ -1597,107 +1597,72 @@ fn eval_jq_depth(
                 }
                 Ok(out)
             }
-            "ascii_downcase" => match input {
-                Value::String(s) => Ok(vec![Value::String(s.to_ascii_lowercase())]),
-                _ => Err(format!(
-                    "jq: ascii_downcase requires string, got {}",
-                    jq_type_name(input)
-                )),
-            },
-            "ascii_upcase" => match input {
-                Value::String(s) => Ok(vec![Value::String(s.to_ascii_uppercase())]),
-                _ => Err(format!(
-                    "jq: ascii_upcase requires string, got {}",
-                    jq_type_name(input)
-                )),
-            },
-            "first" => {
-                if let Some(sub) = arg {
-                    let vals = eval_jq_depth(sub, input, depth + 1, abort)?;
-                    Ok(vals.into_iter().next().into_iter().collect())
+            "ascii_downcase" | "ascii_upcase" => match input {
+                Value::String(s) => Ok(vec![Value::String(if name == "ascii_downcase" {
+                    s.to_ascii_lowercase()
                 } else {
-                    match input {
-                        Value::Array(arr) => Ok(vec![arr.first().cloned().unwrap_or(Value::Null)]),
-                        _ => Err(format!(
-                            "jq: first requires array, got {}",
-                            jq_type_name(input)
-                        )),
-                    }
-                }
-            }
-            "last" => {
+                    s.to_ascii_uppercase()
+                })]),
+                _ => Err(format!("jq: {name} requires string, got {}", jq_type_name(input))),
+            },
+            "first" | "last" => {
+                let is_first = name == "first";
                 if let Some(sub) = arg {
-                    let vals = eval_jq_depth(sub, input, depth + 1, abort)?;
-                    Ok(vals.into_iter().last().into_iter().collect())
+                    let mut iter = eval_jq_depth(sub, input, depth + 1, abort)?.into_iter();
+                    let picked = if is_first { iter.next() } else { iter.last() };
+                    Ok(picked.into_iter().collect())
+                } else if let Value::Array(arr) = input {
+                    let picked = if is_first { arr.first() } else { arr.last() };
+                    Ok(vec![picked.cloned().unwrap_or(Value::Null)])
                 } else {
-                    match input {
-                        Value::Array(arr) => Ok(vec![arr.last().cloned().unwrap_or(Value::Null)]),
-                        _ => Err(format!(
-                            "jq: last requires array, got {}",
-                            jq_type_name(input)
-                        )),
-                    }
+                    Err(format!("jq: {name} requires array, got {}", jq_type_name(input)))
                 }
             }
-            "split" => {
+            "split" | "join" => {
                 let Some(sub) = arg else {
-                    return Err("jq: split requires separator argument".to_string());
+                    return Err(format!("jq: {name} requires separator argument"));
                 };
-                let Value::String(s) = input else {
-                    return Err(format!(
-                        "jq: split requires string input, got {}",
-                        jq_type_name(input)
-                    ));
-                };
-                let seps = eval_jq_depth(sub, input, depth + 1, abort)?;
-                let mut out = Vec::with_capacity(seps.len());
-                for sep in seps {
-                    let Value::String(sep_s) = sep else {
-                        return Err("jq: split separator must be a string".to_string());
+                let seps: Vec<String> = eval_jq_depth(sub, input, depth + 1, abort)?
+                    .into_iter()
+                    .map(|v| match v {
+                        Value::String(s) => Ok(s),
+                        _ => Err(format!("jq: {name} separator must be a string")),
+                    })
+                    .collect::<Result<_, _>>()?;
+                if name == "split" {
+                    let Value::String(s) = input else {
+                        return Err(format!("jq: split requires string input, got {}", jq_type_name(input)));
                     };
-                    let parts: Vec<Value> = if sep_s.is_empty() {
-                        s.chars().map(|c| Value::String(c.to_string())).collect()
-                    } else {
-                        s.split(&sep_s).map(|p| Value::String(p.to_string())).collect()
+                    Ok(seps
+                        .into_iter()
+                        .map(|sep| {
+                            let parts: Vec<Value> = if sep.is_empty() {
+                                s.chars().map(|c| Value::String(c.to_string())).collect()
+                            } else {
+                                s.split(&sep).map(|p| Value::String(p.to_string())).collect()
+                            };
+                            Value::Array(parts)
+                        })
+                        .collect())
+                } else {
+                    let Value::Array(arr) = input else {
+                        return Err(format!("jq: join requires array input, got {}", jq_type_name(input)));
                     };
-                    out.push(Value::Array(parts));
+                    let pieces: Vec<String> = arr
+                        .iter()
+                        .map(|item| match item {
+                            Value::Null => Ok(String::new()),
+                            Value::String(s) => Ok(s.clone()),
+                            Value::Bool(b) => Ok(b.to_string()),
+                            Value::Number(n) => Ok(n.to_string()),
+                            other => Err(format!("jq: cannot join {} element", jq_type_name(other))),
+                        })
+                        .collect::<Result<_, _>>()?;
+                    Ok(seps
+                        .into_iter()
+                        .map(|sep| Value::String(pieces.join(&sep)))
+                        .collect())
                 }
-                Ok(out)
-            }
-            "join" => {
-                let Some(sub) = arg else {
-                    return Err("jq: join requires separator argument".to_string());
-                };
-                let Value::Array(arr) = input else {
-                    return Err(format!(
-                        "jq: join requires array input, got {}",
-                        jq_type_name(input)
-                    ));
-                };
-                let seps = eval_jq_depth(sub, input, depth + 1, abort)?;
-                let mut out = Vec::with_capacity(seps.len());
-                for sep in seps {
-                    let Value::String(sep_s) = sep else {
-                        return Err("jq: join separator must be a string".to_string());
-                    };
-                    let mut pieces = Vec::with_capacity(arr.len());
-                    for item in arr {
-                        match item {
-                            Value::Null => pieces.push(String::new()),
-                            Value::String(s) => pieces.push(s.clone()),
-                            Value::Bool(b) => pieces.push(b.to_string()),
-                            Value::Number(n) => pieces.push(n.to_string()),
-                            other => {
-                                return Err(format!(
-                                    "jq: cannot join {} element",
-                                    jq_type_name(other)
-                                ));
-                            }
-                        }
-                    }
-                    out.push(Value::String(pieces.join(&sep_s)));
-                }
-                Ok(out)
             }
             "any" | "all" => {
                 let Value::Array(arr) = input else {

@@ -1096,62 +1096,46 @@ async fn fetch_url_internal(
                 }
             }
         }
-        if status.as_u16() == 401 {
-            return FetchResult {
-                stdout: "[unauthorized: HTTP 401 (authentication required)]\n".to_string(),
-                stderr: String::new(),
-                exit_code: 1,
-                web_tag: "web · HTTP 401".to_string(),
-                elapsed_ms: start.elapsed().as_millis(),
-                source_ref: None,
-                original_bytes: 0,
-                from_cache: false,
-            };
-        }
-        if status.as_u16() == 429 {
-            let retry_after = resp
-                .headers()
-                .get(reqwest::header::RETRY_AFTER)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|v| !v.is_empty());
-            let msg = match retry_after {
-                Some(ra) => format!("[rate-limited: HTTP 429 (Retry-After: {ra})]\n"),
-                None => "[rate-limited: HTTP 429 (retry later)]\n".to_string(),
-            };
-            return FetchResult {
-                stdout: msg,
-                stderr: String::new(),
-                exit_code: 1,
-                web_tag: "web · HTTP 429".to_string(),
-                elapsed_ms: start.elapsed().as_millis(),
-                source_ref: None,
-                original_bytes: 0,
-                from_cache: false,
-            };
-        }
-        if status.as_u16() == 503 {
-            return FetchResult {
-                stdout: "[service unavailable: HTTP 503 (server overloaded or in maintenance)]\n"
+        let status_notice = match status.as_u16() {
+            401 => Some((
+                "[unauthorized: HTTP 401 (authentication required)]\n".to_string(),
+                1,
+                "web · HTTP 401".to_string(),
+            )),
+            429 => {
+                let ra = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty());
+                let msg = match ra {
+                    Some(v) => format!("[rate-limited: HTTP 429 (Retry-After: {v})]\n"),
+                    None => "[rate-limited: HTTP 429 (retry later)]\n".to_string(),
+                };
+                Some((msg, 1, "web · HTTP 429".to_string()))
+            }
+            503 => Some((
+                "[service unavailable: HTTP 503 (server overloaded or in maintenance)]\n"
                     .to_string(),
-                stderr: String::new(),
-                exit_code: 1,
-                web_tag: "web · HTTP 503".to_string(),
-                elapsed_ms: start.elapsed().as_millis(),
-                source_ref: None,
-                original_bytes: 0,
-                from_cache: false,
-            };
-        }
-        if is_block_status(status) {
-            return FetchResult {
-                stdout: format!(
-                    "[blocked: HTTP {} / JS-rendered or bot-protected — use a real browser]\n",
-                    status.as_u16()
+                1,
+                "web · HTTP 503".to_string(),
+            )),
+            code if is_block_status(status) => Some((
+                format!(
+                    "[blocked: HTTP {code} / JS-rendered or bot-protected — use a real browser]\n"
                 ),
+                2,
+                "web · blocked".to_string(),
+            )),
+            _ => None,
+        };
+        if let Some((stdout, exit_code, web_tag)) = status_notice {
+            return FetchResult {
+                stdout,
                 stderr: String::new(),
-                exit_code: 2,
-                web_tag: "web · blocked".to_string(),
+                exit_code,
+                web_tag,
                 elapsed_ms: start.elapsed().as_millis(),
                 source_ref: None,
                 original_bytes: 0,

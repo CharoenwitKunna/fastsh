@@ -671,10 +671,8 @@ impl SedEndpoint {
 
 enum SedAddr {
     All,
-    Line(usize),
-    Last,
-    Range(usize, Option<usize>),
-    Regex(grep_regex::RegexMatcher),
+    Single(SedEndpoint),
+    LineRange(usize, Option<usize>),
     Span(SedEndpoint, SedEndpoint),
 }
 
@@ -682,10 +680,8 @@ impl SedAddr {
     fn matches(&self, lnum: usize, total_lines: usize, line: &str, active: &mut bool) -> bool {
         match self {
             Self::All => true,
-            Self::Line(n) => lnum == *n,
-            Self::Last => lnum == total_lines,
-            Self::Range(start, end) => lnum >= *start && end.map(|e| lnum <= e).unwrap_or(true),
-            Self::Regex(m) => m.is_match(line.as_bytes()).unwrap_or(false),
+            Self::Single(ep) => ep.matches(lnum, total_lines, line),
+            Self::LineRange(start, end) => lnum >= *start && end.map(|e| lnum <= e).unwrap_or(true),
             Self::Span(start_ep, end_ep) => {
                 if !*active {
                     if start_ep.matches(lnum, total_lines, line) {
@@ -814,18 +810,13 @@ fn parse_sed_addr_prefix<'a>(
             return Err("sed: invalid range end".to_string());
         };
         let addr = match (first_ep, second_ep) {
-            (SedEndpoint::Line(a), SedEndpoint::Line(b)) => SedAddr::Range(a, Some(b)),
-            (SedEndpoint::Line(a), SedEndpoint::Last) => SedAddr::Range(a, None),
+            (SedEndpoint::Line(a), SedEndpoint::Line(b)) => SedAddr::LineRange(a, Some(b)),
+            (SedEndpoint::Line(a), SedEndpoint::Last) => SedAddr::LineRange(a, None),
             (a, b) => SedAddr::Span(a, b),
         };
         return Ok((addr, rem));
     }
-    let addr = match first_ep {
-        SedEndpoint::Line(n) => SedAddr::Line(n),
-        SedEndpoint::Last => SedAddr::Last,
-        SedEndpoint::Regex(m) => SedAddr::Regex(m),
-    };
-    Ok((addr, rest))
+    Ok((SedAddr::Single(first_ep), rest))
 }
 
 fn parse_delimited_part(s: &str, delim: char) -> Result<(String, &str), String> {
