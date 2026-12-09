@@ -1263,7 +1263,16 @@ impl Drop for DoctorTempFixture {
                 workspace_cache::global().invalidate_tree(&canon);
             }
         }
-        let _ = std::fs::remove_dir_all(&self.path);
+        for attempt in 0..10 {
+            match std::fs::remove_dir_all(&self.path) {
+                Ok(()) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if attempt + 1 < 10 => {
+                    std::thread::sleep(Duration::from_millis(10 * (attempt + 1)));
+                }
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -1351,21 +1360,24 @@ pub async fn run_doctor() -> String {
     let rg_cold = shell::run_batch(rg_jobs.clone(), None).await;
     let rg_warm = shell::run_batch(rg_jobs, None).await;
 
-    // 3. External native spawn latency (5 runs)
+    let temp_cwd = std::env::temp_dir().to_string_lossy().into_owned();
+    let temp_cwd_ref = Some(temp_cwd.as_str());
+
+    // 3. External native spawn latency (5 runs — run in temp_dir so child CWD handles never lock `fixture`)
     let mut ext_samples = Vec::with_capacity(5);
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command("cmd /c exit 0", probe_cwd_ref, None).await;
+        let _ = shell::run_command("cmd /c exit 0", temp_cwd_ref, None).await;
         ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     ext_samples.sort_by(|a, b| a.total_cmp(b));
     let ext_med = ext_samples[2];
 
-    // 4. PowerShell 5.1 baseline (1 run)
+    // 4. PowerShell 5.1 baseline (1 run — run in temp_dir so powershell/conhost handles never lock `fixture`)
     let ps_t = Instant::now();
     let ps_res = shell::run_command(
         "powershell -NoProfile -NonInteractive -Command exit 0",
-        probe_cwd_ref,
+        temp_cwd_ref,
         Some(5000),
     )
     .await;
