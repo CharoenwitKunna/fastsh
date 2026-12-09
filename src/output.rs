@@ -1690,6 +1690,7 @@ mod tests {
     fn mk_run(stdout: &str) -> RunOutput {
         RunOutput {
             stdout: stdout.to_string(),
+            raw_stdout_bytes: None,
             stderr: String::new(),
             exit_code: 0,
             elapsed_ms: 5,

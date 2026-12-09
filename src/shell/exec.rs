@@ -3461,6 +3461,7 @@ fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
     let elapsed = start.elapsed();
     RunOutput {
         stdout: String::new(),
+        raw_stdout_bytes: None,
         stderr: if msg.ends_with('\n') {
             msg.to_string()
         } else {
@@ -3527,6 +3528,7 @@ fn direct_run_output(
     let elapsed = start.elapsed();
     RunOutput {
         stdout,
+        raw_stdout_bytes: stats.raw_stdout_bytes.lock().ok().and_then(|mut g| g.take()),
         stderr,
         exit_code,
         elapsed_ms: elapsed.as_millis(),
@@ -3586,6 +3588,7 @@ async fn try_direct_external(
     simple: &(String, Vec<String>),
     cwd: &Path,
     root: Option<&Path>,
+    ephemeral: bool,
     start: Instant,
     timeout_ms: Option<u64>,
     cancel: Option<&CancelHandle>,
@@ -3681,7 +3684,15 @@ async fn try_direct_external(
                     stats_for_ext.timed_out.store(true, Ordering::Relaxed);
                 }
                 let pref = crate::encoding::fallback_preference_from_env_map(None);
-                let dec_out = crate::encoding::decode_vec_smart(ext.stdout, pref, true);
+                let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
+                    ext.stdout,
+                    pref,
+                    true,
+                    ephemeral,
+                );
+                if let Ok(mut g) = stats_for_ext.raw_stdout_bytes.lock() {
+                    *g = raw_bin;
+                }
                 let dec_err = crate::encoding::decode_vec_smart(ext.stderr, pref, true);
                 let lost = dec_out.invalid_sequences + dec_err.invalid_sequences;
                 if lost > 0 {
@@ -4107,6 +4118,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 &simple,
                 &resolved_cwd,
                 root_owned.as_deref(),
+                ephemeral_direct,
                 start,
                 timeout_ms,
                 cancel.as_ref(),
@@ -4415,7 +4427,12 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         .await??;
 
     let final_pref = ctx_for_decode.fallback_preference();
-    let dec_out = crate::encoding::decode_vec_smart(stdout_bytes, final_pref, true);
+    let (dec_out, raw_stdout_bytes) = crate::encoding::decode_vec_smart_preserving_binary(
+        stdout_bytes,
+        final_pref,
+        true,
+        ephemeral_direct,
+    );
     let dec_err = crate::encoding::decode_vec_smart(stderr_bytes, final_pref, true);
     ctx_for_decode
         .record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
@@ -4447,6 +4464,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let source_ref = stats.source_ref.lock().ok().and_then(|g| g.clone());
     Ok(RunOutput {
         stdout,
+        raw_stdout_bytes,
         stderr,
         exit_code,
         elapsed_ms,
@@ -4573,7 +4591,15 @@ where
         let out_bytes = t_out.join().unwrap_or_default();
         let err_bytes = t_err.join().unwrap_or_default();
         let pref = ctx.fallback_preference();
-        let dec_out = crate::encoding::decode_vec_smart(out_bytes, pref, true);
+        let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
+            out_bytes,
+            pref,
+            true,
+            ctx.stats.ephemeral,
+        );
+        if let Ok(mut g) = ctx.stats.raw_stdout_bytes.lock() {
+            *g = raw_bin;
+        }
         let dec_err = crate::encoding::decode_vec_smart(err_bytes, pref, true);
         ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
         (code, dec_out.text, dec_err.text)

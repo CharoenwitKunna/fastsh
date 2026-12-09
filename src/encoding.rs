@@ -313,9 +313,16 @@ pub(crate) struct DecodedText {
     /// Number of invalid UTF-8 byte sequences replaced with `U+FFFD` (excluding binary NUL streams
     /// and literal `U+FFFD` sequences already present in the input).
     pub invalid_sequences: usize,
+    /// `true` when the raw payload was non-UTF-8, non-UTF-16 binary data (contains NUL bytes)
+    /// and had to fall back to lossy UTF-8 replacement.
+    pub is_binary: bool,
 }
 
-fn decode_utf8_lossy_counted(bytes: &[u8], report_replacements: bool) -> DecodedText {
+fn decode_utf8_lossy_counted(
+    bytes: &[u8],
+    report_replacements: bool,
+    is_binary: bool,
+) -> DecodedText {
     let mut out = String::with_capacity(bytes.len());
     let mut rest = bytes;
     let mut invalid_sequences = 0usize;
@@ -343,6 +350,7 @@ fn decode_utf8_lossy_counted(bytes: &[u8], report_replacements: bool) -> Decoded
     DecodedText {
         text: out,
         invalid_sequences,
+        is_binary,
     }
 }
 
@@ -371,6 +379,7 @@ pub(crate) fn decode_bytes_with_system_fallback(
         return DecodedText {
             text: String::new(),
             invalid_sequences: 0,
+            is_binary: false,
         };
     }
 
@@ -386,6 +395,7 @@ pub(crate) fn decode_bytes_with_system_fallback(
                 return DecodedText {
                     text: decoded,
                     invalid_sequences: 0,
+                    is_binary: false,
                 };
             }
         }
@@ -396,6 +406,7 @@ pub(crate) fn decode_bytes_with_system_fallback(
             return DecodedText {
                 text: valid.to_string(),
                 invalid_sequences: 0,
+                is_binary: false,
             };
         }
         Err(err) => err.valid_up_to(),
@@ -407,6 +418,7 @@ pub(crate) fn decode_bytes_with_system_fallback(
             return DecodedText {
                 text: decoded,
                 invalid_sequences: 0,
+                is_binary: false,
             };
         }
     } else if bytes.starts_with(&[0xFE, 0xFF]) {
@@ -414,6 +426,7 @@ pub(crate) fn decode_bytes_with_system_fallback(
             return DecodedText {
                 text: decoded,
                 invalid_sequences: 0,
+                is_binary: false,
             };
         }
     }
@@ -434,6 +447,7 @@ pub(crate) fn decode_bytes_with_system_fallback(
                 return DecodedText {
                     text: cow.into_owned(),
                     invalid_sequences: invalid,
+                    is_binary: false,
                 };
             }
         }
@@ -450,6 +464,7 @@ pub(crate) fn decode_bytes_with_system_fallback(
                         return DecodedText {
                             text: cow.into_owned(),
                             invalid_sequences: 0,
+                            is_binary: false,
                         };
                     }
                 }
@@ -459,7 +474,7 @@ pub(crate) fn decode_bytes_with_system_fallback(
     }
 
     let report = !has_nul && !matches!(pref, FallbackPreference::Disabled);
-    decode_utf8_lossy_counted(bytes, report)
+    decode_utf8_lossy_counted(bytes, report, has_nul)
 }
 
 /// Decodes raw bytes with `pref` and optional live Windows console/OEM/CJK-ACP fallback.
@@ -482,28 +497,53 @@ pub(crate) fn decode_vec_smart(
     pref: FallbackPreference,
     allow_os_codepage: bool,
 ) -> DecodedText {
+    decode_vec_smart_preserving_binary(bytes, pref, allow_os_codepage, false).0
+}
+
+/// Like `decode_vec_smart`, and when `preserve_binary` is `true` and the payload is
+/// binary (invalid UTF-8 containing NUL bytes, not UTF-16 text), also returns the
+/// untouched raw bytes so non-TTY CLI stdout can pass binary streams through intact.
+pub(crate) fn decode_vec_smart_preserving_binary(
+    bytes: Vec<u8>,
+    pref: FallbackPreference,
+    allow_os_codepage: bool,
+    preserve_binary: bool,
+) -> (DecodedText, Option<Vec<u8>>) {
     if bytes.is_empty() {
-        return DecodedText {
-            text: String::new(),
-            invalid_sequences: 0,
-        };
+        return (
+            DecodedText {
+                text: String::new(),
+                invalid_sequences: 0,
+                is_binary: false,
+            },
+            None,
+        );
     }
-    let explicit_utf16 = matches!(pref, FallbackPreference::Explicit(enc) if is_utf16_encoding(enc));
+    let explicit_utf16 =
+        matches!(pref, FallbackPreference::Explicit(enc) if is_utf16_encoding(enc));
     if !explicit_utf16 {
         match String::from_utf8(bytes) {
             Ok(text) => {
-                return DecodedText {
-                    text,
-                    invalid_sequences: 0,
-                };
+                return (
+                    DecodedText {
+                        text,
+                        invalid_sequences: 0,
+                        is_binary: false,
+                    },
+                    None,
+                );
             }
             Err(err) => {
                 let raw = err.into_bytes();
-                return decode_bytes_smart(&raw, pref, allow_os_codepage);
+                let dec = decode_bytes_smart(&raw, pref, allow_os_codepage);
+                let kept = (preserve_binary && dec.is_binary).then_some(raw);
+                return (dec, kept);
             }
         }
     }
-    decode_bytes_smart(&bytes, pref, allow_os_codepage)
+    let dec = decode_bytes_smart(&bytes, pref, allow_os_codepage);
+    let kept = (preserve_binary && dec.is_binary).then_some(bytes);
+    (dec, kept)
 }
 
 /// Appends a single actionable stderr diagnostic when invalid non-UTF-8 text bytes were

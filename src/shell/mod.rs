@@ -86,6 +86,7 @@ pub struct ExecStats {
     pub source_ref: Mutex<Option<SourceRef>>,
     pub(crate) fallback_pref: Mutex<Option<crate::encoding::FallbackPreference>>,
     pub(crate) lossy_replacements: AtomicUsize,
+    pub(crate) raw_stdout_bytes: Mutex<Option<Vec<u8>>>,
     pub web_raw_bytes: AtomicUsize,
     pub web_hits: AtomicUsize,
     pub web_cached_hits: AtomicUsize,
@@ -95,6 +96,9 @@ pub struct ExecStats {
 #[derive(Debug, Clone)]
 pub struct RunOutput {
     pub stdout: String,
+    /// Original raw bytes for binary stdout on CLI `fastsh run` so non-TTY redirects
+    /// pass binary streams through without UTF-8 `U+FFFD` corruption.
+    pub raw_stdout_bytes: Option<Vec<u8>>,
     pub stderr: String,
     pub exit_code: i32,
     pub elapsed_ms: u128,

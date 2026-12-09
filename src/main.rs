@@ -337,6 +337,7 @@ impl FastshMcp {
                 let msg = format!("{e}\n[{}ms · error]", elapsed.as_millis());
                 let err_out = shell::RunOutput {
                     stdout: String::new(),
+                    raw_stdout_bytes: None,
                     stderr: e.to_string(),
                     exit_code: 1,
                     elapsed_ms: elapsed.as_millis(),
@@ -716,7 +717,13 @@ fn write_cli_run_output(
     stdout: &mut impl Write,
     stderr: &mut impl Write,
 ) -> std::io::Result<()> {
-    if !out.stdout.is_empty() {
+    if !stdout_is_tty {
+        if let Some(ref raw) = out.raw_stdout_bytes {
+            stdout.write_all(raw)?;
+        } else if !out.stdout.is_empty() {
+            stdout.write_all(out.stdout.as_bytes())?;
+        }
+    } else if !out.stdout.is_empty() {
         stdout.write_all(out.stdout.as_bytes())?;
     }
     stdout.flush()?;
@@ -767,16 +774,24 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
+            let stdout_is_tty = stdout.is_terminal();
             write_cli_run_output(
                 &out,
                 suppress_footer,
-                stdout.is_terminal(),
+                stdout_is_tty,
                 stderr.is_terminal(),
                 &mut stdout,
                 &mut stderr,
             )?;
 
-            let sent_bytes = out.stdout.len() + out.stderr.len();
+            let sent_stdout_bytes = if !stdout_is_tty {
+                out.raw_stdout_bytes
+                    .as_ref()
+                    .map_or(out.stdout.len(), Vec::len)
+            } else {
+                out.stdout.len()
+            };
+            let sent_bytes = sent_stdout_bytes + out.stderr.len();
             let measured = output::FormattedOutput {
                 text: String::new(),
                 raw_bytes,
@@ -1091,6 +1106,7 @@ mod tests {
     fn cli_run_output_never_writes_footnote_to_stdout_and_gates_stderr_on_tty_and_quiet() {
         let out = shell::RunOutput {
             stdout: "hello\n".to_string(),
+            raw_stdout_bytes: None,
             stderr: "warn".to_string(),
             exit_code: 0,
             elapsed_ms: 2,
@@ -1145,6 +1161,7 @@ mod tests {
 
         let mk_out = |kind: &str, filtered: bool, has_ref: bool| shell::RunOutput {
             stdout: big_md.clone(),
+            raw_stdout_bytes: None,
             stderr: String::new(),
             exit_code: 0,
             elapsed_ms: 10,
@@ -1336,6 +1353,76 @@ mod tests {
             "stderr={}",
             r_mv_root.stderr
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cli_run_preserves_raw_binary_stdout_when_redirected_and_keeps_utf16_and_gbk_text() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_issue48_bin_cli_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // 256-byte binary fixture (0x00..=0xFF)
+        let bin: Vec<u8> = (0u8..=255u8).collect();
+        std::fs::write(base.join("bin.dat"), &bin).unwrap();
+
+        // UTF-16LE BOM text fixture ("Hi\n") — must still decode as text, NOT pass raw UTF-16
+        let utf16 = vec![0xFF, 0xFE, b'H', 0x00, b'i', 0x00, b'\n', 0x00];
+        std::fs::write(base.join("utf16.txt"), &utf16).unwrap();
+
+        // 1. Direct built-in fast path (`cat bin.dat`)
+        let out_direct = shell::run_cli_command_with_root("cat bin.dat", Some(&cwd), None, None)
+            .await
+            .unwrap();
+        assert_eq!(out_direct.exit_code, 0);
+        assert_eq!(out_direct.raw_stdout_bytes.as_deref(), Some(bin.as_slice()));
+        let (mut so_redir, mut se_redir) = (Vec::new(), Vec::new());
+        write_cli_run_output(&out_direct, false, false, false, &mut so_redir, &mut se_redir)
+            .unwrap();
+        assert_eq!(so_redir, bin);
+        // Interactive TTY still writes UTF-8 text (lossy) rather than raw NUL/control bytes
+        let (mut so_tty, mut se_tty) = (Vec::new(), Vec::new());
+        write_cli_run_output(&out_direct, true, true, true, &mut so_tty, &mut se_tty).unwrap();
+        assert_eq!(so_tty, out_direct.stdout.as_bytes());
+
+        // 2. Deno shell path (`cat bin.dat; true`)
+        let out_deno =
+            shell::run_cli_command_with_root("cat bin.dat; true", Some(&cwd), None, None)
+                .await
+                .unwrap();
+        assert_eq!(out_deno.exit_code, 0);
+        assert_eq!(out_deno.raw_stdout_bytes.as_deref(), Some(bin.as_slice()));
+
+        // 3. Inside-fastsh redirect (`cat bin.dat > copy.dat`) stays byte-identical
+        let out_in =
+            shell::run_cli_command_with_root("cat bin.dat > copy.dat", Some(&cwd), None, None)
+                .await
+                .unwrap();
+        assert_eq!(out_in.exit_code, 0);
+        assert_eq!(std::fs::read(base.join("copy.dat")).unwrap(), bin);
+
+        // 4. UTF-16LE BOM text still decodes to UTF-8 (not treated as binary)
+        let out_u16 = shell::run_cli_command_with_root("cat utf16.txt", Some(&cwd), None, None)
+            .await
+            .unwrap();
+        assert_eq!(out_u16.exit_code, 0);
+        assert!(out_u16.raw_stdout_bytes.is_none());
+        assert_eq!(out_u16.stdout, "Hi\n");
+
+        // 5. MCP path (`run_command`, ephemeral=false) does NOT populate raw_stdout_bytes
+        let out_mcp = shell::run_command("cat bin.dat", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(out_mcp.exit_code, 0);
+        assert!(out_mcp.raw_stdout_bytes.is_none());
 
         let _ = std::fs::remove_dir_all(&base);
     }
