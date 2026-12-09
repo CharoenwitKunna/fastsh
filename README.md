@@ -28,11 +28,15 @@ Instead of spawning a new Windows shell for every tool call, your AI agent sends
 
 ## It's.. Really Really Fast. Take a look at the benchmarks.
 
-### 1. Command & Microprocess Speed (up to ~3,500× faster)
+### 1. Command & Microprocess Speed (up to ~3,730× faster)
 
-![fastsh v1.4 vs stock Windows PowerShell 5.1 live benchmark](docs/benchmark-v1.4.gif)
+![fastsh v1.4 vs stock Windows PowerShell 5.1 — 50 micro-commands in slow-mo and 1x real time](docs/benchmark-micro-50.gif)
 
-*Live Windows 11 run (`7,134`-file `django/django`, `60k`-line logs, `outline --match`, and `worker_boot.py`): `176×` faster across all 6 mixed workloads (`40.12 s → 0.23 s`, `100×` excluding the `25 s` pipe stall), up to **`1,048×`** on warm cached repo search and **`~3,500×`** on tiny in-process commands.*
+*50 mixed micro-commands (`echo`, `pwd`, `basename`, `dirname`, `test`, `true`, `hostname`, `whoami`, `date`, `$(( ))` × 5): `2,000×` slow-mo shows `fastsh` completing all 50 built-ins in **`1.70 ms`** (`0.034 ms/cmd` avg) while PowerShell 5.1 is still `1%` into booting `#1`, then switches to `1×` real time (`6.34 s` total, `126.7 ms/cmd` avg → **`~3,730× faster`**; `8.03 ms` / `789×` across 50 separate sequential MCP `run` calls).*
+
+![fastsh v1.4 vs stock Windows PowerShell 5.1 — 6 real-world workloads live benchmark](docs/benchmark-v1.4.gif)
+
+*Live Windows 11 run across 6 real-world workloads (`7,134`-file `django/django`, `60k`-line logs, `outline --match`, and `worker_boot.py`): **`176×` faster** overall (`40.12 s → 228 ms`, `100×` excluding the `25 s` pipe stall), up to **`1,048×`** on warm cached repo search.*
 
 | Workload | Stock Windows | `fastsh` | Speedup |
 | --- | ---: | ---: | --- |
