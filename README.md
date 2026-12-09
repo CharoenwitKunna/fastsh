@@ -28,7 +28,11 @@ Instead of spawning a new Windows shell for every tool call, your AI agent sends
 
 ## It's.. Really Really Fast. Take a look at the benchmarks.
 
-### 1. Command & Microprocess Speed (~3,500× faster)
+### 1. Command & Microprocess Speed (up to ~3,500× faster)
+
+![fastsh v1.4 vs stock Windows PowerShell 5.1 live benchmark](docs/benchmark-v1.4.gif)
+
+*Live Windows 11 run (`7,134`-file `django/django`, `60k`-line logs, `outline --match`, and `worker_boot.py`): `176×` faster across all 6 mixed workloads (`40.12 s → 0.23 s`, `100×` excluding the `25 s` pipe stall), up to **`1,048×`** on warm cached repo search and **`~3,500×`** on tiny in-process commands.*
 
 | Workload | Stock Windows | `fastsh` | Speedup |
 | --- | ---: | ---: | --- |
