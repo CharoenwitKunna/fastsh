@@ -3618,4 +3618,74 @@ mod tests {
 
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn grep_dash_i_cache_redirect_coherence_nested_quotes_and_diff_crlf() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh-robustness-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("sample.txt"), "needle_old\n").unwrap();
+        fs::write(base.join("lf.txt"), "a+b\n").unwrap();
+        fs::write(base.join("crlf.txt"), "a + b\r\n").unwrap();
+        let cwd = base.to_string_lossy().to_string();
+
+        let r_grep = run_command("grep -rnI needle_old .", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_grep.exit_code, 0, "stderr={}", r_grep.stderr);
+        assert!(
+            r_grep.stdout.contains("sample.txt"),
+            "grep -I must keep filenames, got: {}",
+            r_grep.stdout
+        );
+
+        let r_chain = run_command(
+            "rg needle_old . && echo needle_new > sample.txt && rg needle_new .",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_chain.exit_code, 0, "stderr={}", r_chain.stderr);
+        assert!(r_chain.stdout.contains("needle_new"));
+
+        // Deno built-in output redirect still works cleanly through WordExecCommand.
+        let r_pwd = run_command("pwd > pwd_out.txt && cat pwd_out.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_pwd.exit_code, 0, "stderr={}", r_pwd.stderr);
+        assert!(r_pwd.stdout.to_ascii_lowercase().contains("fastsh-robustness-test-"));
+
+        let r_nested = run_command(
+            r#"echo "$(echo "don't")" $((1+1))"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_nested.exit_code, 0, "stderr={}", r_nested.stderr);
+        assert_eq!(r_nested.stdout.trim(), "don't 2");
+
+        // diff -b distinguishes "a+b" vs "a + b", while diff -w ignores all whitespace + CRLF
+        let r_diff_b = run_command("diff -b lf.txt crlf.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_diff_b.exit_code, 1);
+        let r_diff_w = run_command("diff -w lf.txt crlf.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_diff_w.exit_code, 0, "stderr={}", r_diff_w.stderr);
+
+        // --strip-trailing-cr handles CRLF vs LF without ignoring internal spaces
+        fs::write(base.join("same_crlf.txt"), "a+b\r\n").unwrap();
+        let r_cr = run_command("diff --strip-trailing-cr lf.txt same_crlf.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cr.exit_code, 0, "stderr={}", r_cr.stderr);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

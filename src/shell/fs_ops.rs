@@ -18,7 +18,8 @@ use crate::workspace_cache;
 
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_root, check_path_within_root_access,
-    normalize_lexical_components, path_starts_with_ci, resolve_arg_path, ExecCtx, PathAccess,
+    is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci, resolve_arg_path,
+    ExecCtx, PathAccess,
 };
 use super::ExecStats;
 
@@ -1737,7 +1738,8 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
-        let canon_clean = if meta.file_type().is_symlink() {
+        let is_link = is_reparse_or_symlink(&meta);
+        let canon_clean = if is_link {
             clean
                 .parent()
                 .and_then(|p| canonicalize_clean(p).ok())
@@ -1746,11 +1748,11 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         } else {
             canonicalize_clean(&clean).unwrap_or_else(|_| normalize_lexical_components(&clean))
         };
-        if meta.is_dir() && !meta.file_type().is_symlink() {
+        if meta.is_dir() && !is_link {
             workspace_cache::global().unwatch_root(&canon_clean);
         }
         workspace_cache::global().invalidate_file_mutation(&canon_clean, true);
-        let res = if meta.file_type().is_symlink() {
+        let res = if is_link {
             // Never recurse through a symlink/junction target; remove only the link itself.
             fs::remove_file(&clean).or_else(|_| fs::remove_dir(&clean))
         } else if meta.is_dir() {
@@ -1910,21 +1912,6 @@ impl ShellCommand for GuardedCpCommand {
     }
 }
 
-fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
-    }
-    false
-}
-
 fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result<()> {
     if let Some(r) = root {
         check_path_within_root_access(r, src, PathAccess::Read)
@@ -2049,7 +2036,7 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             }
         }
         let src_is_sym = fs::symlink_metadata(&src)
-            .map(|m| m.file_type().is_symlink())
+            .map(|m| is_reparse_or_symlink(&m))
             .unwrap_or(false);
         let canon_src = if src_is_sym {
             src.parent()
@@ -2068,7 +2055,19 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             workspace_cache::global().unwatch_root(&canon_src);
         }
         workspace_cache::global().invalidate_file_mutation(&canon_src, true);
-        if let Err(e) = fs::rename(&src, &target) {
+        let rename_res = match fs::rename(&src, &target) {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(17) && !src_is_sym => {
+                if src.is_dir() {
+                    copy_dir_recursive(&src, &target, ctx.root.as_deref())
+                        .and_then(|()| fs::remove_dir_all(&src))
+                } else {
+                    fs::copy(&src, &target).and_then(|_| fs::remove_file(&src))
+                }
+            }
+            Err(e) => Err(e),
+        };
+        if let Err(e) = rename_res {
             workspace_cache::global().invalidate_file_mutation(&canon_src, true);
             workspace_cache::global().invalidate_file_mutation(&canon_target, true);
             err.push_str(&format!("mv: {src_raw}: {e}\n"));

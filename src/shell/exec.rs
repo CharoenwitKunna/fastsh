@@ -1252,21 +1252,35 @@ fn bytes_to_os_string(data: Vec<u8>) -> OsString {
     }
 }
 
+const MAX_WORD_BRACE_EXPANSIONS: usize = 4096;
+
 fn expand_word_braces(parts: Vec<WordPart>) -> Vec<Vec<WordPart>> {
     let mut results: Vec<Vec<WordPart>> = vec![Vec::new()];
     for part in parts {
         match part {
             WordPart::Brace(alternatives) => {
-                let expanded: Vec<Vec<WordPart>> = alternatives
-                    .into_iter()
-                    .flat_map(|w| expand_word_braces(w.into_parts()))
-                    .collect();
+                let mut expanded: Vec<Vec<WordPart>> = Vec::new();
+                for w in alternatives {
+                    let sub = expand_word_braces(w.into_parts());
+                    let remaining = MAX_WORD_BRACE_EXPANSIONS.saturating_sub(expanded.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    expanded.extend(sub.into_iter().take(remaining));
+                }
                 if expanded.is_empty() {
                     continue;
                 }
-                let mut next = Vec::with_capacity(results.len() * expanded.len());
-                for prefix in &results {
+                let cap = results
+                    .len()
+                    .saturating_mul(expanded.len())
+                    .min(MAX_WORD_BRACE_EXPANSIONS);
+                let mut next = Vec::with_capacity(cap);
+                'outer: for prefix in &results {
                     for alt in &expanded {
+                        if next.len() >= MAX_WORD_BRACE_EXPANSIONS {
+                            break 'outer;
+                        }
                         let mut combined = Vec::with_capacity(prefix.len() + alt.len());
                         combined.extend(prefix.iter().cloned());
                         combined.extend(alt.iter().cloned());
@@ -1909,6 +1923,17 @@ impl ShellCommand for WordExecCommand {
                 }
             }
 
+            // LIFO drop order guarantees `run_stdout`/`run_stderr` file handles close
+            // BEFORE `redirect_guard` invalidates WorkspaceCache on every exit path.
+            struct RedirectCacheGuard(Vec<PathBuf>);
+            impl Drop for RedirectCacheGuard {
+                fn drop(&mut self) {
+                    for path in &self.0 {
+                        workspace_cache::global().invalidate_file_mutation(path, true);
+                    }
+                }
+            }
+            let mut redirect_guard = RedirectCacheGuard(Vec::new());
             let mut run_stdin = context.stdin.clone();
             let mut run_stdout = context.stdout.clone();
             let mut run_stderr = context.stderr.clone();
@@ -1999,6 +2024,7 @@ impl ShellCommand for WordExecCommand {
                                         }
                                     }
                                     workspace_cache::global().invalidate_file_mutation(&resolved, true);
+                                    redirect_guard.0.push(resolved.clone());
                                     let is_append = *op == RedirectOpOutput::Append;
                                     match std::fs::OpenOptions::new()
                                         .write(true)
@@ -3670,6 +3696,8 @@ async fn try_direct_builtin(
         if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
             let reason = stderr.lines().next().unwrap_or("unsupported flag").trim().to_string();
             let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+            let readonly_ext = is_readonly_external(&lower, &os_args);
+            let invalidate_root = ctx.root.as_deref().unwrap_or(cwd).to_path_buf();
             let cwd_owned = cwd.to_path_buf();
             let ctx_ext = ctx.clone();
             let lower_owned = lower.clone();
@@ -3688,6 +3716,9 @@ async fn try_direct_builtin(
             })
             .await
             .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?;
+            if !readonly_ext {
+                workspace_cache::global().invalidate_tree(&invalidate_root);
+            }
             stats.used_builtin.store(false, Ordering::Relaxed);
             used_external = true;
             match ext_res {

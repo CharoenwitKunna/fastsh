@@ -1155,8 +1155,9 @@ pub(super) const DIFF_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("new_file", Some('N'), Some("new-file")),
     FlagSpec::flag("brief", Some('q'), Some("brief")),
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
-    FlagSpec::flag("ignore_ws", Some('b'), Some("ignore-space-change")),
-    FlagSpec::flag("ignore_ws", Some('w'), Some("ignore-all-space")),
+    FlagSpec::flag("ignore_space_change", Some('b'), Some("ignore-space-change")),
+    FlagSpec::flag("ignore_all_space", Some('w'), Some("ignore-all-space")),
+    FlagSpec::flag("strip_trailing_cr", None, Some("strip-trailing-cr")),
     FlagSpec::usize_range("context", Some('U'), None, 0, usize::MAX),
 ];
 
@@ -1190,7 +1191,7 @@ struct DiffFileLines {
     ends_with_newline: bool,
 }
 
-fn split_diff_lines(bytes: &[u8], ctx: &ExecCtx) -> DiffFileLines {
+fn split_diff_lines(bytes: &[u8], ctx: &ExecCtx, strip_cr: bool) -> DiffFileLines {
     if bytes.is_empty() {
         return DiffFileLines {
             lines: Vec::new(),
@@ -1201,7 +1202,16 @@ fn split_diff_lines(bytes: &[u8], ctx: &ExecCtx) -> DiffFileLines {
     ctx.record_lossy_replacements(decoded.invalid_sequences);
     let text = decoded.text;
     let ends_with_newline = text.ends_with('\n');
-    let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+    let mut lines: Vec<String> = text
+        .split('\n')
+        .map(|l| {
+            if strip_cr {
+                l.strip_suffix('\r').unwrap_or(l).to_string()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect();
     if ends_with_newline {
         lines.pop();
     }
@@ -1378,7 +1388,14 @@ pub(super) fn run_diff_sync(
     let new_file = parsed.has("new_file");
     let brief = parsed.has("brief");
     let ignore_case = parsed.has("ignore_case");
-    let ignore_ws = parsed.has("ignore_ws");
+    let ws_mode = if parsed.has("ignore_all_space") {
+        diff::WhitespaceMode::IgnoreAllSpace
+    } else if parsed.has("ignore_space_change") {
+        diff::WhitespaceMode::IgnoreSpaceChange
+    } else {
+        diff::WhitespaceMode::Exact
+    };
+    let strip_cr = parsed.has("strip_trailing_cr") || ws_mode != diff::WhitespaceMode::Exact;
     let files = parsed.into_positionals();
 
     if files.len() != 2 {
@@ -1397,7 +1414,7 @@ pub(super) fn run_diff_sync(
                 let _ = stderr.write_line(&format!("diff: {p}: {e}"));
                 return Err(2);
             }
-            return Ok(split_diff_lines(&buf, ctx));
+            return Ok(split_diff_lines(&buf, ctx, strip_cr));
         }
         let full = match ctx.resolve_path(cwd, p, PathAccess::Read) {
             Ok(resolved) => resolved,
@@ -1407,7 +1424,7 @@ pub(super) fn run_diff_sync(
             }
         };
         match workspace_cache::global().read_file_verified(&full) {
-            Ok(b) => Ok(split_diff_lines(&b, ctx)),
+            Ok(b) => Ok(split_diff_lines(&b, ctx, strip_cr)),
             Err(e) if new_file && e.kind() == std::io::ErrorKind::NotFound => Ok(DiffFileLines {
                 lines: Vec::new(),
                 ends_with_newline: true,
@@ -1428,8 +1445,9 @@ pub(super) fn run_diff_sync(
         Err(c) => return c,
     };
 
-    let raw_ops = diff::compute_diff_ops(&a_file.lines, &b_file.lines, ignore_case, ignore_ws);
-    let ops = if ignore_ws {
+    let raw_ops =
+        diff::compute_diff_ops_with_mode(&a_file.lines, &b_file.lines, ignore_case, ws_mode);
+    let ops = if ws_mode != diff::WhitespaceMode::Exact {
         raw_ops
     } else {
         adjust_ops_for_trailing_newline(

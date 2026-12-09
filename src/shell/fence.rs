@@ -203,7 +203,7 @@ pub(crate) fn check_path_within_root_access(
                 cur.push(seg);
                 match fs::symlink_metadata(&cur) {
                     Ok(meta) => {
-                        let is_sym = meta.file_type().is_symlink();
+                        let is_sym = is_reparse_or_symlink(&meta);
                         if is_last && access == PathAccess::Unlink && is_sym {
                             // Removing/moving a symlink inside root: verify its parent resolves inside root.
                             let parent = cur.parent().ok_or_else(blocked_root_err)?;
@@ -236,6 +236,21 @@ pub(crate) fn check_path_within_root_access(
     } else {
         Err(blocked_root_err())
     }
+}
+
+pub(super) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
 }
 
 /// Ensures `candidate` (existing or not yet created) stays inside canonical `root`.
