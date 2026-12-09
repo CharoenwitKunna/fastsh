@@ -1697,6 +1697,7 @@ mod tests {
             used_builtin: true,
             used_external: false,
             reaped_helpers: 0,
+            detached_background: 0,
             timed_out: false,
             web_tag: None,
             hint: None,

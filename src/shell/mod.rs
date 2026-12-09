@@ -77,6 +77,11 @@ pub struct ExecStats {
     pub used_builtin: AtomicBool,
     pub used_external: AtomicBool,
     pub reaped_helpers: AtomicUsize,
+    pub detached_background: AtomicUsize,
+    /// Literal `(name, args)` signatures of top-level/subshell `&`-backgrounded
+    /// simple external commands, consumed once each at execution time so the
+    /// command can be detached instead of awaited (issue #44).
+    pub(crate) background_externals: Mutex<Vec<(String, Vec<String>)>>,
     pub timed_out: AtomicBool,
     pub abort_flag: AtomicBool,
     pub(crate) arith_failed: AtomicBool,
@@ -102,6 +107,7 @@ pub struct RunOutput {
     pub used_builtin: bool,
     pub used_external: bool,
     pub reaped_helpers: usize,
+    pub detached_background: usize,
     pub timed_out: bool,
     pub web_tag: Option<String>,
     pub hint: Option<String>,
@@ -129,6 +135,14 @@ impl RunOutput {
             parts.push("closed 1 background helper".to_string());
         } else if self.reaped_helpers > 1 {
             parts.push(format!("closed {} background helpers", self.reaped_helpers));
+        }
+        if self.detached_background == 1 {
+            parts.push("detached 1 background process".to_string());
+        } else if self.detached_background > 1 {
+            parts.push(format!(
+                "detached {} background processes",
+                self.detached_background
+            ));
         }
         if let Some(ref h) = self.hint {
             if !h.is_empty() {
@@ -330,6 +344,47 @@ mod tests {
         .unwrap();
         assert_eq!(out_fetch.exit_code, 1);
         assert!(out_fetch.stderr.contains("blocked by --root"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn run_backgrounded_external_detaches_and_returns_promptly() {
+        let base = std::env::temp_dir().join(format!("fastsh_bg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        // Issue #44: `cmd & echo` must return as soon as the foreground
+        // command finishes, detaching the backgrounded external instead of
+        // hanging until the timeout kills its Job Object.
+        let t0 = Instant::now();
+        let out = run_command(
+            "ping -n 20 127.0.0.1 & echo bg-started",
+            Some(&cwd_str),
+            Some(20_000),
+        )
+        .await
+        .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "backgrounded run took {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            out.stdout.contains("bg-started"),
+            "got stdout: {:?}",
+            out.stdout
+        );
+        assert!(!out.timed_out);
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.detached_background, 1);
+        assert!(
+            out.timing_footer()
+                .contains("detached 1 background process"),
+            "footer: {}",
+            out.timing_footer()
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

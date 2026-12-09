@@ -2082,6 +2082,9 @@ pub(super) struct AstWalkInfo {
     pub extra_env_upper: HashSet<String>,
     pub output_redirects: Vec<PathBuf>,
     pub has_dynamic_output_redirect: bool,
+    /// Literal `(name, args)` for simple external commands backgrounded with
+    /// `&` (detachable at execution time; see issue #44).
+    pub background_externals: Vec<(String, Vec<String>)>,
 }
 
 fn record_output_redirect(redirect: &Option<parser::Redirect>, info: &mut AstWalkInfo) {
@@ -2379,6 +2382,56 @@ pub(super) fn collect_ast_commands(
     collect_ast_commands_inner(list, cwd, root, info, false)
 }
 
+/// Records a literal simple external command backgrounded with `&` so it can
+/// be detached at execution time instead of awaited by `deno_task_shell`'s
+/// `AsyncCommandBehavior::Wait` (issue #44). Anything dynamic (expansions,
+/// globs, redirects, env prefixes, pipelines, negation, built-ins) is left
+/// unrecorded and keeps the previous await-until-timeout behavior.
+fn record_background_external(seq: &Sequence, info: &mut AstWalkInfo) {
+    let Sequence::Pipeline(p) = seq else {
+        return;
+    };
+    if p.negated {
+        return;
+    }
+    let PipelineInner::Command(c) = &p.inner else {
+        return;
+    };
+    if c.redirect.is_some() {
+        return;
+    }
+    let CommandInner::Simple(s) = &c.inner else {
+        return;
+    };
+    if !s.env_vars.is_empty() || s.args.is_empty() {
+        return;
+    }
+    let Some(name) = s.args.first().and_then(literal_argv_word) else {
+        return;
+    };
+    if name.is_empty()
+        || is_builtin_name(&name)
+        || matches!(
+            name.as_str(),
+            DYN_EXEC_INTERNAL
+                | ARITH_EXEC_INTERNAL
+                | PARAM_EXEC_INTERNAL
+                | WORD_EXEC_INTERNAL
+                | WORD_SETVAR_INTERNAL
+        )
+    {
+        return;
+    }
+    let mut args = Vec::with_capacity(s.args.len().saturating_sub(1));
+    for w in &s.args[1..] {
+        let Some(arg) = literal_argv_word(w) else {
+            return;
+        };
+        args.push(arg);
+    }
+    info.background_externals.push((name, args));
+}
+
 fn collect_ast_commands_inner(
     list: &SequentialList,
     cwd: &Path,
@@ -2387,6 +2440,9 @@ fn collect_ast_commands_inner(
     may_continue_on_fail: bool,
 ) -> Result<(), String> {
     for (idx, item) in list.items.iter().enumerate() {
+        if item.is_async {
+            record_background_external(&item.sequence, info);
+        }
         let item_may_continue = may_continue_on_fail || (idx + 1 < list.items.len());
         collect_sequence_inner(&item.sequence, cwd, root, info, item_may_continue)?;
     }

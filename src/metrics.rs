@@ -2436,6 +2436,7 @@ mod tests {
             used_builtin: !used_ext,
             used_external: used_ext,
             reaped_helpers: 0,
+            detached_background: 0,
             timed_out: false,
             web_tag: if web_raw > 0 { Some("web · cached".into()) } else { None },
             hint: None,

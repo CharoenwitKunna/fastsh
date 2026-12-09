@@ -3122,6 +3122,27 @@ pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
     }
 }
 
+/// Consumes one recorded `&`-backgrounded literal external signature if the
+/// evaluated command matches it. Each signature is consumed once, so an
+/// identical foreground invocation afterwards still runs (and is awaited)
+/// normally.
+fn consume_background_signature(stats: &ExecStats, name: &str, args: &[OsString]) -> bool {
+    let Ok(mut sigs) = stats.background_externals.lock() else {
+        return false;
+    };
+    let Some(pos) = sigs.iter().position(|(n, a)| {
+        n.eq_ignore_ascii_case(name)
+            && a.len() == args.len()
+            && a.iter()
+                .zip(args.iter())
+                .all(|(lit, ev)| lit == &ev.to_string_lossy())
+    }) else {
+        return false;
+    };
+    sigs.remove(pos);
+    true
+}
+
 impl ShellCommand for ExternalWinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_external.store(true, Ordering::Relaxed);
@@ -3137,6 +3158,57 @@ impl ShellCommand for ExternalWinCommand {
             let cwd = context.state.cwd().clone();
             let env = context.state.env_vars().clone();
             let args = context.args;
+            if consume_background_signature(&ctx.stats, &command_name, &args) {
+                // `&`-backgrounded simple external command (issue #44):
+                // detach instead of letting `deno_task_shell`'s Wait behavior
+                // and this future block the whole run until the deadline kills
+                // the job. The detached thread owns the Job Object until the
+                // process exits on its own; its output is drained/discarded.
+                let mut stderr = context.stderr;
+                return match runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env) {
+                    Ok(exe) => {
+                        let stats_t = ctx.stats.clone();
+                        let ctx_t = ctx.clone();
+                        let name_t = command_name.clone();
+                        let spawned = std::thread::Builder::new()
+                            .name("fastsh-bg-external".to_string())
+                            .spawn(move || {
+                                let res = runner_win::run_external::<std::io::Empty>(
+                                    &exe,
+                                    &args,
+                                    &cwd,
+                                    &env,
+                                    None,
+                                    None,
+                                    &stats_t.abort_flag,
+                                    None,
+                                );
+                                if !is_readonly_external(&name_t, &args) {
+                                    workspace_cache::global()
+                                        .invalidate_tree(ctx_t.root.as_deref().unwrap_or(&cwd));
+                                }
+                                let _ = res;
+                            });
+                        match spawned {
+                            Ok(_) => {
+                                ctx.stats
+                                    .detached_background
+                                    .fetch_add(1, Ordering::Relaxed);
+                                ExecuteResult::from_exit_code(0)
+                            }
+                            Err(_) => ExecuteResult::from_exit_code(1),
+                        }
+                    }
+                    Err(msg) => {
+                        let _ = stderr.write_line(&msg);
+                        ExecuteResult::from_exit_code(if msg.contains("command not found") {
+                            127
+                        } else {
+                            1
+                        })
+                    }
+                };
+            }
             let has_stdin = stdin_is_connected(&context.stdin);
             let stdin_opt = if has_stdin {
                 Some(PipeReadAdapter(context.stdin))
@@ -3280,6 +3352,7 @@ fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
         used_builtin: true,
         used_external: false,
         reaped_helpers: 0,
+        detached_background: 0,
         timed_out: false,
         web_tag: None,
         hint: None,
@@ -3342,6 +3415,7 @@ fn direct_run_output(
         used_builtin: stats.used_builtin.load(Ordering::Relaxed),
         used_external: stats.used_external.load(Ordering::Relaxed),
         reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
+        detached_background: stats.detached_background.load(Ordering::Relaxed),
         timed_out: stats.timed_out.load(Ordering::Relaxed),
         web_tag: stats.web_tag.lock().ok().and_then(|g| g.clone()),
         hint: stats.hint.lock().ok().and_then(|g| g.clone()),
@@ -3921,6 +3995,11 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     rewrite_dynamic_commands(&mut list);
 
     let stats = Arc::new(ExecStats::default());
+    if !ast_info.background_externals.is_empty() {
+        if let Ok(mut bg) = stats.background_externals.lock() {
+            *bg = ast_info.background_externals.clone();
+        }
+    }
     if ast_info.has_builtin {
         stats.used_builtin.store(true, Ordering::Relaxed);
     }
@@ -4169,6 +4248,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         used_builtin: stats.used_builtin.load(Ordering::Relaxed),
         used_external: stats.used_external.load(Ordering::Relaxed),
         reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
+        detached_background: stats.detached_background.load(Ordering::Relaxed),
         timed_out: stats.timed_out.load(Ordering::Relaxed),
         web_tag,
         hint,
