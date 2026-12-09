@@ -49,11 +49,10 @@ use super::fs_ops::{
 use super::preprocess::{
     collect_ast_commands, decode_hex, eval_arith_expr, is_param_subst_list, literal_simple_command,
     literal_word_text, param_glob_strip, parse_param_spec, preprocess_arithmetic,
-    preprocess_command,
-    preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words,
-    rewrite_shell_words_into, uppercase_var_names, AstWalkInfo, FetchPipeSpec, ParamOp,
-    RewriteEntry, RewriteTable, ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL, PARAM_EXEC_INTERNAL,
-    WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
+    preprocess_command, preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words,
+    rewrite_shell_words_into, uppercase_var_names, validate_shell_complexity, AstWalkInfo,
+    FetchPipeSpec, ParamOp, RewriteEntry, RewriteTable, ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL,
+    MAX_SHELL_NEST_DEPTH, PARAM_EXEC_INTERNAL, WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
 };
 use super::search::{
     run_fd_sync, run_find_sync, run_search_sync, FdCommand, FindCommand, SearchCommand,
@@ -1255,14 +1254,26 @@ fn bytes_to_os_string(data: Vec<u8>) -> OsString {
 
 const MAX_WORD_BRACE_EXPANSIONS: usize = 4096;
 
-fn expand_word_braces(parts: Vec<WordPart>) -> Vec<Vec<WordPart>> {
+fn expand_word_braces(parts: Vec<WordPart>) -> Result<Vec<Vec<WordPart>>, String> {
+    expand_word_braces_depth(parts, 0)
+}
+
+fn expand_word_braces_depth(
+    parts: Vec<WordPart>,
+    depth: usize,
+) -> Result<Vec<Vec<WordPart>>, String> {
+    if depth > MAX_SHELL_NEST_DEPTH {
+        return Err(format!(
+            "shell parse error: brace expansion nesting exceeds maximum depth ({MAX_SHELL_NEST_DEPTH})"
+        ));
+    }
     let mut results: Vec<Vec<WordPart>> = vec![Vec::new()];
     for part in parts {
         match part {
             WordPart::Brace(alternatives) => {
                 let mut expanded: Vec<Vec<WordPart>> = Vec::new();
                 for w in alternatives {
-                    let sub = expand_word_braces(w.into_parts());
+                    let sub = expand_word_braces_depth(w.into_parts(), depth + 1)?;
                     let remaining = MAX_WORD_BRACE_EXPANSIONS.saturating_sub(expanded.len());
                     if remaining == 0 {
                         break;
@@ -1297,7 +1308,7 @@ fn expand_word_braces(parts: Vec<WordPart>) -> Vec<Vec<WordPart>> {
             }
         }
     }
-    results
+    Ok(results)
 }
 
 fn split_ifs_fields(raw: &str) -> (Vec<String>, bool, bool) {
@@ -1478,6 +1489,7 @@ fn execute_sub_raw<'a>(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_param_word_str<'a>(
     word: &'a str,
     preserve_glob_escapes: bool,
@@ -1486,8 +1498,14 @@ fn eval_param_word_str<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    depth: usize,
 ) -> LocalBoxFuture<'a, Result<String, String>> {
     Box::pin(async move {
+        if depth > MAX_SHELL_NEST_DEPTH {
+            return Err(format!(
+                "shell parse error: parameter expansion nesting exceeds maximum depth ({MAX_SHELL_NEST_DEPTH})"
+            ));
+        }
         if word.is_empty() {
             return Ok(String::new());
         }
@@ -1499,6 +1517,7 @@ fn eval_param_word_str<'a>(
         if !has_magic && (preserve_glob_escapes || !word.contains('\\')) {
             return Ok(word.to_string());
         }
+        validate_shell_complexity(word)?;
         let p1 = preprocess_command(word);
         let p2 = preprocess_param_expansions(&p1)?;
         let p3 = preprocess_arithmetic(&p2)?;
@@ -1507,6 +1526,7 @@ fn eval_param_word_str<'a>(
         } else {
             format!("__w {p3}")
         };
+        validate_shell_complexity(&dummy)?;
         let mut parsed =
             parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
         uppercase_var_names(&mut parsed);
@@ -1536,6 +1556,7 @@ fn eval_param_word_str<'a>(
                 stdin.clone(),
                 stderr.clone(),
                 table,
+                depth + 1,
             )
             .await?;
             for item in evaluated {
@@ -1553,8 +1574,14 @@ fn eval_param_body<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    depth: usize,
 ) -> LocalBoxFuture<'a, Result<OsString, String>> {
     Box::pin(async move {
+        if depth > MAX_SHELL_NEST_DEPTH {
+            return Err(format!(
+                "shell parse error: parameter expansion nesting exceeds maximum depth ({MAX_SHELL_NEST_DEPTH})"
+            ));
+        }
         let spec = parse_param_spec(body)?;
         let raw_val = state
             .get_var(OsStr::new(spec.var))
@@ -1570,16 +1597,34 @@ fn eval_param_body<'a>(
                 if is_set(colon) {
                     raw_val.unwrap_or_default()
                 } else {
-                    eval_param_word_str(word, false, state, changes, stdin, stderr, table).await?
+                    eval_param_word_str(
+                        word,
+                        false,
+                        state,
+                        changes,
+                        stdin,
+                        stderr,
+                        table,
+                        depth + 1,
+                    )
+                    .await?
                 }
             }
             ParamOp::Assign { colon, word } => {
                 if is_set(colon) {
                     raw_val.unwrap_or_default()
                 } else {
-                    let val =
-                        eval_param_word_str(word, false, state, changes, stdin, stderr, table)
-                            .await?;
+                    let val = eval_param_word_str(
+                        word,
+                        false,
+                        state,
+                        changes,
+                        stdin,
+                        stderr,
+                        table,
+                        depth + 1,
+                    )
+                    .await?;
                     let ch = EnvChange::SetShellVar(
                         canon_var_name(spec.var),
                         OsString::from(&val),
@@ -1591,7 +1636,17 @@ fn eval_param_body<'a>(
             }
             ParamOp::Alternate { colon, word } => {
                 if is_set(colon) {
-                    eval_param_word_str(word, false, state, changes, stdin, stderr, table).await?
+                    eval_param_word_str(
+                        word,
+                        false,
+                        state,
+                        changes,
+                        stdin,
+                        stderr,
+                        table,
+                        depth + 1,
+                    )
+                    .await?
                 } else {
                     String::new()
                 }
@@ -1603,22 +1658,49 @@ fn eval_param_body<'a>(
                     let msg = if word.is_empty() {
                         "parameter null or not set".to_string()
                     } else {
-                        eval_param_word_str(word, false, state, changes, stdin, stderr, table)
-                            .await?
+                        eval_param_word_str(
+                            word,
+                            false,
+                            state,
+                            changes,
+                            stdin,
+                            stderr,
+                            table,
+                            depth + 1,
+                        )
+                        .await?
                     };
                     return Err(format!("{}: {msg}", spec.var));
                 }
             }
             ParamOp::StripPrefix { longest, pat } => {
                 let val = raw_val.unwrap_or_default();
-                let pat_val =
-                    eval_param_word_str(pat, true, state, changes, stdin, stderr, table).await?;
+                let pat_val = eval_param_word_str(
+                    pat,
+                    true,
+                    state,
+                    changes,
+                    stdin,
+                    stderr,
+                    table,
+                    depth + 1,
+                )
+                .await?;
                 param_glob_strip(&val, &pat_val, true, longest)
             }
             ParamOp::StripSuffix { longest, pat } => {
                 let val = raw_val.unwrap_or_default();
-                let pat_val =
-                    eval_param_word_str(pat, true, state, changes, stdin, stderr, table).await?;
+                let pat_val = eval_param_word_str(
+                    pat,
+                    true,
+                    state,
+                    changes,
+                    stdin,
+                    stderr,
+                    table,
+                    depth + 1,
+                )
+                .await?;
                 param_glob_strip(&val, &pat_val, false, longest)
             }
         };
@@ -1637,8 +1719,14 @@ fn eval_word_parts_inner_bash<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    depth: usize,
 ) -> LocalBoxFuture<'a, Result<Vec<OsString>, String>> {
     Box::pin(async move {
+        if depth > MAX_SHELL_NEST_DEPTH {
+            return Err(format!(
+                "shell parse error: word expansion nesting exceeds maximum depth ({MAX_SHELL_NEST_DEPTH})"
+            ));
+        }
         let mut result: Vec<OsString> = Vec::new();
         let mut current_text: Vec<EvalTextPart> = Vec::new();
         for part in parts {
@@ -1672,6 +1760,7 @@ fn eval_word_parts_inner_bash<'a>(
                             stdin.clone(),
                             stderr.clone(),
                             table,
+                            depth + 1,
                         )
                         .await?
                     } else {
@@ -1690,6 +1779,7 @@ fn eval_word_parts_inner_bash<'a>(
                         stdin.clone(),
                         stderr.clone(),
                         table,
+                        depth + 1,
                     )
                     .await?;
                     let mut combined = OsString::new();
@@ -1775,10 +1865,16 @@ fn eval_word_parts_bash<'a>(
     stdin: ShellPipeReader,
     stderr: ShellPipeWriter,
     table: &'a RewriteTable,
+    depth: usize,
 ) -> LocalBoxFuture<'a, Result<Vec<OsString>, String>> {
     Box::pin(async move {
+        if depth > MAX_SHELL_NEST_DEPTH {
+            return Err(format!(
+                "shell parse error: word expansion nesting exceeds maximum depth ({MAX_SHELL_NEST_DEPTH})"
+            ));
+        }
         let mut all = Vec::new();
-        for branch in expand_word_braces(parts) {
+        for branch in expand_word_braces(parts)? {
             let res = eval_word_parts_inner_bash(
                 branch,
                 false,
@@ -1789,6 +1885,7 @@ fn eval_word_parts_bash<'a>(
                 stdin.clone(),
                 stderr.clone(),
                 table,
+                depth,
             )
             .await?;
             if is_assignment {
@@ -1835,6 +1932,7 @@ impl ShellCommand for ParamCommand {
                 context.stdin,
                 context.stderr.clone(),
                 &table,
+                0,
             )
             .await
             {
@@ -1882,6 +1980,7 @@ impl ShellCommand for SetVarCommand {
                 context.stdin,
                 context.stderr.clone(),
                 &table,
+                0,
             )
             .await
             {
@@ -1934,6 +2033,7 @@ impl ShellCommand for WordExecCommand {
                     context.stdin.clone(),
                     context.stderr.clone(),
                     &table,
+                    0,
                 )
                 .await
                 {
@@ -1972,6 +2072,7 @@ impl ShellCommand for WordExecCommand {
                             context.stdin.clone(),
                             context.stderr.clone(),
                             &table,
+                            0,
                         )
                         .await
                         {
@@ -2107,6 +2208,7 @@ impl ShellCommand for WordExecCommand {
                     context.stdin.clone(),
                     context.stderr.clone(),
                     &table,
+                    0,
                 )
                 .await
                 {
@@ -4078,6 +4180,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         ));
     }
 
+    validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
     let normalized_cmd = preprocess_command(cmd);
     let param_cmd =
         preprocess_param_expansions(&normalized_cmd).map_err(anyhow::Error::msg)?;

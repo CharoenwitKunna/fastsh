@@ -670,8 +670,10 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    const WORKER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(WORKER_THREAD_STACK_BYTES)
         .build()?;
     let res = rt.block_on(async_main(cli));
     rt.shutdown_timeout(std::time::Duration::from_millis(500));
@@ -1425,5 +1427,81 @@ mod tests {
         assert!(out_mcp.raw_stdout_bytes.is_none());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn mcp_server_survives_issue50_deep_shell_and_jq_inputs() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let metrics_file = std::env::temp_dir().join(format!(
+            "fastsh_mcp_issue50_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&metrics_file);
+        let mcp = FastshMcp::with_metrics_path(None, metrics_file.clone());
+        let writer = mcp.metrics_writer();
+
+        let (server_io, client_io) = tokio::io::duplex(256 * 1024);
+        let server_task = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+
+        let (r, mut w) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(r);
+
+        let and_300 = format!("{}true", "true && ".repeat(300));
+        let sub_150 = format!("{}echo x{}", "(".repeat(150), ")".repeat(150));
+        let jq_13k = format!("jq -n '{}'", vec!["1"; 13_001].join("+"));
+
+        let msgs = vec![
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo alive"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"cmd":and_300}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run","arguments":{"cmd":sub_150}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run","arguments":{"cmd":jq_13k}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo alive"}}}),
+        ];
+        for m in msgs {
+            let line = serde_json::to_string(&m).unwrap();
+            w.write_all(line.as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+        }
+        w.flush().await.unwrap();
+
+        let mut resps = Vec::new();
+        for _ in 0..6 {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "MCP server exited prematurely");
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            resps.push(v);
+        }
+
+        let r2 = resps.iter().find(|v| v["id"] == 2).unwrap();
+        assert!(r2["result"]["content"][0]["text"].as_str().unwrap().contains("alive"));
+
+        for id in [3, 4] {
+            let r_bad = resps.iter().find(|v| v["id"] == id).unwrap();
+            assert_eq!(r_bad["result"]["isError"], true, "id={id}: {r_bad}");
+            let text = r_bad["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains("shell parse error"), "id={id}: {text}");
+        }
+
+        let r5 = resps.iter().find(|v| v["id"] == 5).unwrap();
+        let text5 = r5["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text5.contains("maximum depth"), "id=5: {text5}");
+
+        let r6 = resps.iter().find(|v| v["id"] == 6).unwrap();
+        assert_ne!(r6["result"]["isError"], true, "id=6: {r6}");
+        assert!(r6["result"]["content"][0]["text"].as_str().unwrap().contains("alive"));
+
+        drop(w);
+        drop(reader);
+        server_task.await.unwrap();
+        writer.shutdown();
+        let _ = std::fs::remove_file(&metrics_file);
+        let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
     }
 }

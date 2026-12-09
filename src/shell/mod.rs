@@ -4103,4 +4103,113 @@ mod tests {
         assert_eq!(r_to.exit_code, 124);
         assert!(r_to.timed_out);
     }
+
+    #[tokio::test]
+    async fn shell_complexity_guard_blocks_stack_overflow_vectors_without_false_positives() {
+        use super::preprocess::{
+            preprocess_arithmetic, preprocess_param_expansions, MAX_SHELL_BOOL_CHAIN,
+            MAX_SHELL_NEST_DEPTH, MAX_SHELL_PIPE_CHAIN,
+        };
+
+        // 1. Exact boundaries succeed cleanly even on default debug test stack
+        let ok_and = format!("{}true", "true && ".repeat(MAX_SHELL_BOOL_CHAIN));
+        let r_ok_and = run_command(&ok_and, None, Some(10_000)).await.unwrap();
+        assert_eq!(r_ok_and.exit_code, 0, "stderr={}", r_ok_and.stderr);
+
+        let ok_sub = format!(
+            "{}echo nested_ok{}",
+            "(".repeat(MAX_SHELL_NEST_DEPTH),
+            ")".repeat(MAX_SHELL_NEST_DEPTH)
+        );
+        let r_ok_sub = run_command(&ok_sub, None, Some(10_000)).await.unwrap();
+        assert_eq!(r_ok_sub.exit_code, 0, "stderr={}", r_ok_sub.stderr);
+        assert_eq!(r_ok_sub.stdout.trim(), "nested_ok");
+
+        // 2. Reported issue #50 vectors + unreported sibling vectors reject with `shell parse error`
+        let over_and = format!("{}true", "true && ".repeat(MAX_SHELL_BOOL_CHAIN + 1));
+        let issue50_and = format!("{}true", "true && ".repeat(300));
+        let over_or = format!("{}true", "false || ".repeat(MAX_SHELL_BOOL_CHAIN + 1));
+        let over_pipe = format!("{}true", "true | ".repeat(MAX_SHELL_PIPE_CHAIN + 1));
+        let issue50_sub = format!("{}echo x{}", "(".repeat(150), ")".repeat(150));
+        let over_sub = format!(
+            "{}echo x{}",
+            "(".repeat(MAX_SHELL_NEST_DEPTH + 1),
+            ")".repeat(MAX_SHELL_NEST_DEPTH + 1)
+        );
+        let cmdsubst_deep = format!("echo {}echo x{}", "$(".repeat(500), ")".repeat(500));
+        let arith_deep = format!("echo {}1{}", "$((".repeat(5000), "))".repeat(5000));
+        let brace_deep = format!("echo {}b{}", "{a,".repeat(1200), "}".repeat(1200));
+        let param_deep = format!("echo {}x{}", "${a:-".repeat(1500), "}".repeat(1500));
+        let backtick_and = format!("echo `{}true`", "true && ".repeat(MAX_SHELL_BOOL_CHAIN + 5));
+        // Combined nesting + boolean chain (must not reset boolean budget inside subshells)
+        let combo_half = (MAX_SHELL_BOOL_CHAIN / 2) + 5;
+        let combo = format!(
+            "{}({}true)",
+            "true && ".repeat(combo_half),
+            "true && ".repeat(combo_half)
+        );
+
+        for (label, bad_cmd) in [
+            ("over_and", &over_and),
+            ("issue50_and_300", &issue50_and),
+            ("over_or", &over_or),
+            ("over_pipe", &over_pipe),
+            ("over_sub", &over_sub),
+            ("issue50_sub_150", &issue50_sub),
+            ("cmdsubst_500", &cmdsubst_deep),
+            ("arith_5000", &arith_deep),
+            ("brace_1200", &brace_deep),
+            ("param_1500", &param_deep),
+            ("backtick_and", &backtick_and),
+            ("combo_nest_bool", &combo),
+        ] {
+            let err = run_command(bad_cmd, None, Some(5_000))
+                .await
+                .expect_err(&format!("expected shell parse error for {label}"));
+            assert!(
+                err.to_string().contains("shell parse error"),
+                "{label}: unexpected error: {err}"
+            );
+        }
+
+        // Direct preprocessor entrypoints also fail closed without overflowing
+        let direct_arith = format!("echo {}1{}", "$((".repeat(500), "))".repeat(500));
+        assert!(preprocess_arithmetic(&direct_arith).is_err());
+        let direct_param = format!(
+            "echo \"{}echo ${{x}}{}\"",
+            "$(".repeat(500),
+            ")".repeat(500)
+        );
+        // Should return cleanly (either Ok or Err, never stack overflow)
+        let _ = preprocess_param_expansions(&direct_param);
+
+        // 3. No false positives on valid wide/quoted/sequential commands
+        let many_semis = format!("{}echo seq_ok", "true; ".repeat(300));
+        let r_semi = run_command(&many_semis, None, Some(10_000)).await.unwrap();
+        assert_eq!(r_semi.exit_code, 0, "stderr={}", r_semi.stderr);
+        assert_eq!(r_semi.stdout.trim(), "seq_ok");
+
+        let many_lines = format!("{}echo lines_ok", "true && true\n".repeat(200));
+        let r_lines = run_command(&many_lines, None, Some(10_000)).await.unwrap();
+        assert_eq!(r_lines.exit_code, 0, "stderr={}", r_lines.stderr);
+        assert_eq!(r_lines.stdout.trim(), "lines_ok");
+
+        let quoted_pipes = format!("echo '{}'", vec!["a"; 300].join("|"));
+        let r_qp = run_command(&quoted_pipes, None, Some(5_000)).await.unwrap();
+        assert_eq!(r_qp.exit_code, 0, "stderr={}", r_qp.stderr);
+
+        let dquoted_and = format!("echo \"{}\"", vec!["a"; 300].join(" && "));
+        let r_dq = run_command(&dquoted_and, None, Some(5_000)).await.unwrap();
+        assert_eq!(r_dq.exit_code, 0, "stderr={}", r_dq.stderr);
+
+        let many_params = format!("echo {}", vec!["${a:-x}"; 200].join(" "));
+        let r_mp = run_command(&many_params, None, Some(10_000)).await.unwrap();
+        assert_eq!(r_mp.exit_code, 0, "stderr={}", r_mp.stderr);
+
+        let arith_ops = run_command("echo $(( (1 | 2) && (3 | 4) ))", None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(arith_ops.exit_code, 0, "stderr={}", arith_ops.stderr);
+        assert_eq!(arith_ops.stdout.trim(), "1");
+    }
 }

@@ -266,4 +266,7 @@ fn main() {
     let res_path = out_dir.join("fastsh.res");
     fs::write(&res_path, res).expect("failed to write fastsh.res");
     println!("cargo:rustc-link-arg-bins={}", res_path.display());
+    // Reserve an 8 MiB stack on the Windows main thread (default is 1 MiB; committed lazily
+    // by the OS) so CLI runs match the Tokio worker stack budget.
+    println!("cargo:rustc-link-arg-bins=/STACK:8388608");
 }
