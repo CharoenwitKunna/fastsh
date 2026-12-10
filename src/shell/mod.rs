@@ -3169,6 +3169,10 @@ mod tests {
             "((fetch --help) 2>err.txt) >out.txt"
         );
         assert_eq!(
+            mr("echo hi >o.txt 2>err.txt # note"),
+            "((echo hi     # note\n) 2>err.txt\n) >o.txt"
+        );
+        assert_eq!(
             mr("cd sub >out.txt 2>err.txt"),
             "__fastsh_multiredir 1 o out.txt 2 o err.txt -- cd sub"
         );
@@ -3409,6 +3413,57 @@ mod tests {
         assert!(!r.timed_out);
         assert!(r.stdout.contains("fg"), "stdout: {}", r.stdout);
         assert_eq!(fs::read_to_string(base.join("o.txt")).unwrap(), "bghi\n");
+
+        // Literal segment with a trailing comment keeps the nested
+        // subshell form (comment termination) and runs normally.
+        let r = run_command(
+            "echo hi >o.txt 2>err.txt # note",
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(!r.timed_out);
+        assert_eq!(fs::read_to_string(base.join("o.txt")).unwrap(), "hi\n");
+        assert_eq!(fs::read_to_string(base.join("err.txt")).unwrap(), "");
+
+        // Chained form on the next line: the following command runs.
+        let r = run_command(
+            "echo a >o.txt 2>e.txt # c\necho b",
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(r.stdout.contains("b"), "stdout: {}", r.stdout);
+        assert_eq!(fs::read_to_string(base.join("o.txt")).unwrap(), "a\n");
+
+        // A `;` inside the comment is comment text, same as the plain
+        // single-redirect form: nothing after it on the line runs.
+        let r = run_command(
+            "echo a >o.txt 2>e.txt # c; echo b",
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(r.stdout, "", "stdout: {}", r.stdout);
+        assert_eq!(fs::read_to_string(base.join("o.txt")).unwrap(), "a\n");
+
+        // Redirect chars inside the comment are not redirects.
+        let r = run_command(
+            "echo hi >o.txt 2>err.txt # note >fake",
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(fs::read_to_string(base.join("o.txt")).unwrap(), "hi\n");
+        assert!(!base.join("fake").exists());
 
         workspace_cache::global().unwatch_root(&base_clean);
         let _ = fs::remove_dir_all(&base);

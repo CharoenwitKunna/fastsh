@@ -849,12 +849,15 @@ pub fn preprocess_command(cmd: &str) -> String {
 //   their effects, like the single-redirect DynExec form. The walk
 //   root-checks and records every spec target (see
 //   `collect_multiredir_inner`), like a plain redirect.
-// - Two shapes keep the nested-subshell rewrite (one redirect per
+// - Three shapes keep the nested-subshell rewrite (one redirect per
 //   level, reverse order): subshell bodies, whose flat wrapper argv
-//   cannot represent a group, and a literal `fetch`, whose AST-walk
+//   cannot represent a group; a literal `fetch`, whose AST-walk
 //   pipe detection keys on the literal first word in
-//   `collect_pipeline_inner`; hiding it behind the wrapper would
-//   change piped versus unpiped handling.
+//   `collect_pipeline_inner` (hiding it behind the wrapper would
+//   change piped versus unpiped handling); and literal segments with
+//   a trailing comment, which would swallow the rest of a wrapper
+//   segment (the subshell form's newline before the closing paren
+//   terminates the comment correctly).
 // - Redirect forms fastsh does not support (`2>&-`, fds above 2, `<&n`,
 //   `>&file`, `<>`) are routed to the same internal command, which reports
 //   the unsupported form and returns before running anything, instead of
@@ -1771,7 +1774,12 @@ fn mr_process_segment(seg: &str) -> String {
         }
         MrFirstWord::Literal(_) => {
             if scan.has_comment {
-                seg.to_string()
+                // A trailing comment would swallow the rest of a wrapper
+                // segment (including the separator after it), so literal
+                // segments with a comment keep the nested-subshell form,
+                // whose newline-before-paren branch terminates the
+                // comment correctly.
+                mr_subshell_form(&body, &scan.redirs, scan.has_comment)
             } else {
                 mr_wrapper_segment(&body, &scan.redirs)
             }
