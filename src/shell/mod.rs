@@ -3167,6 +3167,14 @@ mod tests {
             "__fastsh_multiredir 1 o out.txt 2 o err.txt -- $cmd sub"
         );
         assert_eq!(
+            mr("cd sub >-- 2>err.txt"),
+            "__fastsh_multiredir 1 o -- 2 o err.txt -- cd sub"
+        );
+        assert_eq!(
+            mr(r#"cd sub >"--" 2>err.txt"#),
+            r#"__fastsh_multiredir 1 o "--" 2 o err.txt -- cd sub"#
+        );
+        assert_eq!(
             mr("(echo hi) >out.txt 2>err.txt"),
             "(((echo hi)) 2>err.txt) >out.txt"
         );
@@ -3461,6 +3469,70 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(r.stdout.trim(), root_s, "stdout: {}", r.stdout);
+
+        // A literal `--` spec target desyncs the runtime separator
+        // search, so the wrapper errors malformed and the inner cd never
+        // runs. The walk must not simulate the cd either.
+        let r = run_command_with_root(
+            "cd sub >-- 2>err.txt; cat <../secret.txt",
+            Some(&root_s),
+            None,
+            Some(&root_clean),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(
+            r.stderr.contains("[blocked by --root"),
+            "stderr: {}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("TOPSECRET"), "stdout: {}", r.stdout);
+
+        // Same shape with the quoted target spelling.
+        let r = run_command_with_root(
+            r#"cd sub >"--" 2>err.txt; cat <../secret.txt"#,
+            Some(&root_s),
+            None,
+            Some(&root_clean),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(!r.stdout.contains("TOPSECRET"), "stdout: {}", r.stdout);
+
+        // A spec target that cannot be opened means the wrapper errors
+        // before dispatch, so the simulated cwd must not move either.
+        let r = run_command_with_root(
+            "cd sub >nope/out.txt 2>err.txt; cat <../secret.txt",
+            Some(&root_s),
+            None,
+            Some(&root_clean),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(
+            r.stderr.contains("[blocked by --root"),
+            "stderr: {}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("TOPSECRET"), "stdout: {}", r.stdout);
+
+        // Hand-typed wrapper invocation with a non-producer pairing
+        // (`1 i`): the `i` op ignores fd at runtime and dispatches, so
+        // a dynamic inner name must still register the guarded
+        // builtins. The guarded cat refuses the outside path.
+        let r = run_command_with_root(
+            "c=cat; __fastsh_multiredir 1 i inside.txt -- $c ../secret.txt",
+            Some(&root_s),
+            None,
+            Some(&root_clean),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(!r.stdout.contains("TOPSECRET"), "stdout: {}", r.stdout);
 
         // Dynamic name resolving to a builtin external and to an unknown
         // command through the wrapper.

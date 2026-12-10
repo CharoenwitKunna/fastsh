@@ -4363,14 +4363,49 @@ fn check_export_pwd_under_root(
 /// recheck. Dynamic or malformed inner commands clear `sim_cwd`, the
 /// same conservative answer as a plain dynamic `cd`.
 ///
+/// Whether a literal wrapper spec target looks openable against the
+/// pre-inner simulated cwd: an existing file for input, an existing
+/// parent directory (and no directory at the target itself) for output.
+/// Unresolvable relative paths count as not openable.
+fn multiredir_spec_target_openable(
+    raw: &str,
+    is_input: bool,
+    sim_cwd: Option<&Path>,
+) -> bool {
+    if raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
+        return true;
+    }
+    let p = normalize_windows_path(raw);
+    let is_abs = p.is_absolute()
+        || matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
+    let cand = if is_abs {
+        p
+    } else if let Some(cur) = sim_cwd {
+        cur.join(p)
+    } else {
+        return false;
+    };
+    if is_input {
+        cand.is_file()
+    } else {
+        !cand.is_dir()
+            && cand
+                .parent()
+                .map(|parent| parent.is_dir())
+                .unwrap_or(false)
+    }
+}
+
 /// The simulation must only run when the inner command really runs at
-/// runtime. The wrapper returns on a `u` (unsupported) spec or on an
-/// outside-root spec target before dispatching, so in those cases the
-/// cwd does not move and `sim_cwd` stays put; simulating through them
-/// would misjudge a `;`-separated follow-on relative redirect. Spec
-/// output/input targets are therefore root-checked here against the
-/// pre-inner `sim_cwd`, mirroring plain redirects, and non-producer
-/// fd/op pairings count as malformed.
+/// runtime. The wrapper returns on a `u` (unsupported) spec, on an
+/// outside-root spec target, on a malformed spec (including a literal
+/// `--` target, which desyncs the runtime separator search), or on a
+/// spec target that cannot be opened, in all cases before dispatching.
+/// Simulating through any of those would misjudge a `;`-separated
+/// follow-on relative redirect, since the real cwd did not move. Spec
+/// output/input targets are therefore root-checked and openability-
+/// checked here against the pre-inner `sim_cwd`, mirroring plain
+/// redirects, and non-producer fd/op pairings count as malformed.
 fn collect_multiredir_inner(
     info: &mut AstWalkInfo,
     root: Option<&Path>,
@@ -4404,7 +4439,13 @@ fn collect_multiredir_inner(
                         }
                         _ => false,
                     };
-                    if !pairing_ok {
+                    // A literal `--` target desyncs this walk from the
+                    // runtime: the wrapper finds its separator with
+                    // `position("--")` over the expanded args, landing on
+                    // the target, and errors malformed before dispatch.
+                    if !pairing_ok
+                        || literal_word_text(&args[idx + 2]).as_deref() == Some("--")
+                    {
                         malformed = true;
                     }
                     specs.push((fd, op, idx + 2));
@@ -4438,9 +4479,28 @@ fn collect_multiredir_inner(
         return Ok(());
     };
     if malformed {
+        info.has_dynamic_command = true;
         info.sim_cwd = None;
         return Ok(());
     }
+    // The wrapper opens every spec target before dispatching, so a
+    // target that cannot be opened (missing parent directory for an
+    // output, missing file for an input) also means the inner command
+    // never runs. Only simulate its cwd effect when every target looks
+    // openable against the pre-inner cwd.
+    let dispatch_plausible = specs.iter().all(|(_, op, tidx)| {
+        if !matches!(op.as_str(), "o" | "a" | "i") {
+            return true;
+        }
+        match literal_word_text(&args[*tidx]) {
+            Some(raw) => multiredir_spec_target_openable(
+                &raw,
+                op == "i",
+                info.sim_cwd.as_deref(),
+            ),
+            None => false,
+        }
+    });
     let inner = &args[sep + 1..];
     let Some(first) = inner.first() else {
         info.has_dynamic_command = true;
@@ -4469,7 +4529,7 @@ fn collect_multiredir_inner(
         }
         if root.is_some() && lower == "export" {
             check_export_pwd_under_root(info, inner)?;
-        } else if lower == "cd" {
+        } else if lower == "cd" && dispatch_plausible {
             simulate_cd_arg(info, root, inner);
         }
     }
