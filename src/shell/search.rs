@@ -887,11 +887,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("extended_regexp", None, Some("extended-regexp")),
     FlagSpec::flag("no_heading", None, Some("no-heading")),
-    FlagSpec::flag("heading", None, Some("heading")),
-    FlagSpec::flag("column", None, Some("column")),
-    FlagSpec::flag("stats", None, Some("stats")),
     FlagSpec::opt_str("color", None, Some("color")),
-    FlagSpec::str("sort", None, Some("sort")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
     FlagSpec::str("type", Some('t'), Some("type")),
     FlagSpec::str("type_not", Some('T'), Some("type-not")),
@@ -930,11 +926,7 @@ pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("extended_regexp", Some('E'), Some("extended-regexp")),
     FlagSpec::flag("no_heading", None, Some("no-heading")),
-    FlagSpec::flag("heading", None, Some("heading")),
-    FlagSpec::flag("column", None, Some("column")),
-    FlagSpec::flag("stats", None, Some("stats")),
     FlagSpec::opt_str("color", None, Some("color")),
-    FlagSpec::str("sort", None, Some("sort")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
     FlagSpec::str("type", Some('t'), Some("type")),
     FlagSpec::str("type_not", Some('T'), Some("type-not")),
@@ -2478,6 +2470,36 @@ impl ShellCommand for FindCommand {
         }
         .boxed_local()
     }
+}
+
+/// Pre-scans `find` arguments for unsupported predicates so external fallback can run
+/// before the built-in walks the filesystem.
+pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a.starts_with('-') || a == "!" {
+            break;
+        }
+        i += 1;
+    }
+    while i < args.len() {
+        match args[i].as_str() {
+            "!" | "-not" | "-print" | "-a" | "-and" => i += 1,
+            "-maxdepth" | "-mindepth" | "-type" | "-name" | "-iname" | "-path" => {
+                i += 2;
+            }
+            "-exec" => {
+                i += 1;
+                while i < args.len() && args[i] != ";" && args[i] != "+" {
+                    i += 1;
+                }
+                i += 1;
+            }
+            other => return Some(format!("find: unsupported flag/expression '{other}'")),
+        }
+    }
+    None
 }
 
 pub(super) fn run_find_sync(

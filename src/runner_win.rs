@@ -508,7 +508,6 @@ pub fn resolve_executable(
 }
 
 /// Resolves ALL matching external executables across `cwd` and `PATH` (for `which -a`).
-#[allow(dead_code)]
 pub fn resolve_all_executables(
     cmd_name: &OsStr,
     cwd: &Path,

@@ -31,6 +31,7 @@ pub(crate) use fs_ops::{
     arg_strings, format_path_display, read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
 };
 pub use preprocess::preprocess_command;
+pub(crate) use text_ops::RegexClassState;
 
 /// Cancellation handle wired to MCP `RequestContext.ct` or batch cancellation.
 #[derive(Clone, Default)]
@@ -4461,5 +4462,186 @@ mod tests {
         let r3 = res[3].as_ref().unwrap();
         assert_eq!(r3.exit_code, 0, "after_any cleanup must run under fail_fast: {r3:?}");
         assert!(r3.stdout.contains("cleanup_ran"));
+    }
+
+    #[tokio::test]
+    async fn wave2_msys_param_expansion_heredoc_braces_sed_awk_xargs_which() {
+        let dir = std::env::temp_dir().join(format!("fastsh_wave2_shell_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cwd_s = dir.to_string_lossy().to_string();
+
+        // 1. MSYS literal-arg preservation & quoted option-value drive check
+        assert_eq!(preprocess_command(r#"echo "/c/api/v1""#), r#"echo "/c/api/v1""#);
+        assert_eq!(preprocess_command(r#"echo "/dev/null""#), r#"echo "/dev/null""#);
+        assert_eq!(preprocess_command(r#"jq '/a/b'"#), r#"jq '/a/b'"#);
+        assert_eq!(preprocess_command(r#"echo hi > /dev/null"#), r#"echo hi > NUL"#);
+        assert_eq!(preprocess_command(r#"ls "${P:-/v/1}""#), r#"ls "${P:-/v/1}""#);
+        if let Some(unused) = (b'm'..=b'z').find(|&b| {
+            !std::path::Path::new(&format!("{}:\\", (b as char).to_ascii_uppercase())).exists()
+        }) {
+            let u = unused as char;
+            let cmd = format!(r#"curl --route="/{u}/1/items""#);
+            assert_eq!(preprocess_command(&cmd), cmd);
+        }
+
+        // 2. Parameter expansion quotes, braces, operators, and nested expansion
+        let r_p1 = run_command(r#"echo "${UNSET:-"a}b"}""#, Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_p1.exit_code, 0, "stderr={}", r_p1.stderr);
+        assert_eq!(r_p1.stdout.trim(), "a}b");
+
+        let r_p2 = run_command(
+            r#"echo "${UNSET:-'first'; 'second'}""#,
+            Some(&cwd_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_p2.exit_code, 0, "stderr={}", r_p2.stderr);
+        assert_eq!(r_p2.stdout.trim(), "'first'; 'second'");
+
+        let r_p3 = run_command(r#"echo "${UNSET:-a | b}""#, Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_p3.exit_code, 0, "stderr={}", r_p3.stderr);
+        assert_eq!(r_p3.stdout.trim(), "a | b");
+
+        // 3. Backtick escape parity, quoted/unquoted heredocs, BraceGroup vs BraceWord
+        assert!(preprocess::validate_shell_complexity(r#"echo `echo a\\` && echo ok"#).is_ok());
+        let bt_bypass = format!(r#"echo `echo a\\` && {}true"#, "true && ".repeat(70));
+        assert!(
+            preprocess::validate_shell_complexity(&bt_bypass).is_err(),
+            "even-backslash backtick must close and catch trailing && chain"
+        );
+
+        let quoted_hd = format!("cat <<'EOF'\n{}\nEOF", "(".repeat(40));
+        assert!(
+            preprocess::validate_shell_complexity(&quoted_hd).is_ok(),
+            "quoted heredoc body must not trip complexity guard"
+        );
+
+        let unquoted_hd_pipes = format!("cat <<EOF\n{}\nEOF", vec!["x"; 80].join(" | "));
+        assert!(
+            preprocess::validate_shell_complexity(&unquoted_hd_pipes).is_ok(),
+            "literal pipes inside unquoted heredoc must not trip complexity guard"
+        );
+
+        let unquoted_hd_deep = format!("cat <<EOF\n{}echo hi{}\nEOF", "$( ".repeat(30), " )".repeat(30));
+        assert!(
+            preprocess::validate_shell_complexity(&unquoted_hd_deep).is_err(),
+            "deeply nested expansions inside unquoted heredoc must still be rejected"
+        );
+
+        let deep_brace_groups = format!("{}echo hi; {}", "{ ".repeat(28), " }".repeat(28));
+        assert!(preprocess::validate_shell_complexity(&deep_brace_groups).is_err());
+
+        let wide_word_braces = format!("echo {}", "{a ".repeat(30));
+        let r_wb = run_command(&wide_word_braces, Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_wb.exit_code, 0, "stderr={}", r_wb.stderr);
+
+        // 4. sed -i non-UTF-8 (GBK + UTF-16LE BOM) lossless encoding round-trip + .bak raw bytes
+        let gbk_file = dir.join("gbk.txt");
+        let gbk_orig: Vec<u8> = vec![0xC4, 0xE3, 0xBA, 0xC3, b' ', b'f', b'o', b'o', b'\n'];
+        fs::write(&gbk_file, &gbk_orig).unwrap();
+        let r_sed_gbk = run_command(
+            r#"FASTSH_FALLBACK_ENCODING=gbk sed -i.bak "s/foo/bar/" gbk.txt"#,
+            Some(&cwd_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_sed_gbk.exit_code, 0, "stderr={}", r_sed_gbk.stderr);
+        assert_eq!(
+            fs::read(&gbk_file).unwrap(),
+            vec![0xC4, 0xE3, 0xBA, 0xC3, b' ', b'b', b'a', b'r', b'\n'],
+            "sed -i must re-encode GBK back to GBK"
+        );
+        assert_eq!(fs::read(dir.join("gbk.txt.bak")).unwrap(), gbk_orig);
+
+        let utf16_file = dir.join("u16.txt");
+        let mut u16_bytes = vec![0xFFu8, 0xFEu8];
+        for u in "hello foo\n".encode_utf16() {
+            u16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&utf16_file, &u16_bytes).unwrap();
+        let r_sed_u16 = run_command(r#"sed -i "s/foo/baz/" u16.txt"#, Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_sed_u16.exit_code, 0, "stderr={}", r_sed_u16.stderr);
+        let u16_after = fs::read(&utf16_file).unwrap();
+        assert!(u16_after.starts_with(&[0xFF, 0xFE]), "UTF-16LE BOM lost");
+        let mut u16_expected = vec![0xFFu8, 0xFEu8];
+        for u in "hello baz\n".encode_utf16() {
+            u16_expected.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(u16_after, u16_expected);
+
+        // 5. sed & awk `/` inside bracket classes `[...]`
+        let r_sed_cls = run_command(
+            r#"printf 'a/b\n' | sed 's/[a/b]/X/g'"#,
+            Some(&cwd_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_sed_cls.exit_code, 0, "stderr={}", r_sed_cls.stderr);
+        assert_eq!(r_sed_cls.stdout, "XXX\n");
+
+        let r_awk_cls = run_command(
+            r#"printf 'a/b\ncd\n' | awk '/[a/b]/ {print}'"#,
+            Some(&cwd_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_awk_cls.exit_code, 0, "stderr={}", r_awk_cls.stderr);
+        assert_eq!(r_awk_cls.stdout, "a/b\n");
+
+        // 6. awk NR/FNR seeding + field shrink/regrow reuse
+        let r_awk_nr = run_command(
+            r#"printf 'a b c d e\nx y\n1 2 3 4 5 6\n' | awk -v NR=10 '{ print NR, NF, $2, $6 }'"#,
+            Some(&cwd_s),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_awk_nr.exit_code, 0, "stderr={}", r_awk_nr.stderr);
+        assert_eq!(r_awk_nr.stdout, "11 5 b \n12 2 y \n13 6 2 6\n");
+
+        // 7. xargs -t, -I default echo, -I command pos, -I "" reject, sleep via dispatch, which -a
+        let r_x1 = run_command("printf 'one\\ntwo\\n' | xargs -t -I{}", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_x1.exit_code, 0, "stderr={}", r_x1.stderr);
+        assert_eq!(r_x1.stdout, "one\ntwo\n");
+        assert!(r_x1.stderr.contains("echo one"));
+
+        let r_x_cmd = run_command("printf 'echo\\n' | xargs -I{} {} hello_cmd", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_x_cmd.exit_code, 0, "stderr={}", r_x_cmd.stderr);
+        assert_eq!(r_x_cmd.stdout.trim(), "hello_cmd");
+
+        let r_x_empty = run_command("printf 'a\\n' | xargs -I '' echo x", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_ne!(r_x_empty.exit_code, 0);
+
+        let r_x_sleep = run_command("printf '0.01\\n0.01\\n' | xargs -P 2 -I{} sleep {}", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_x_sleep.exit_code, 0, "stderr={}", r_x_sleep.stderr);
+
+        let r_which = run_command("which -a rg", Some(&cwd_s), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_which.exit_code, 0);
+        assert!(r_which.stdout.contains("rg: fastsh built-in"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

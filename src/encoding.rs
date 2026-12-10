@@ -477,6 +477,205 @@ pub(crate) fn decode_bytes_with_system_fallback(
     decode_utf8_lossy_counted(bytes, report, has_nul)
 }
 
+/// Detected source text encoding for lossless in-place round-trips (e.g. `sed -i`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SourceEncoding {
+    Utf8,
+    Utf16Le { bom: bool },
+    Utf16Be { bom: bool },
+    Codepage(&'static Encoding),
+}
+
+/// Decodes raw bytes with `pref` and optional live Windows console/OEM/CJK-ACP fallback,
+/// also returning the detected `SourceEncoding` so in-place editors can re-encode back
+/// without silently changing file encoding or stripping BOMs.
+pub(crate) fn decode_bytes_smart_with_encoding(
+    bytes: &[u8],
+    pref: FallbackPreference,
+    allow_os_codepage: bool,
+) -> (DecodedText, SourceEncoding) {
+    let sys = if allow_os_codepage && matches!(pref, FallbackPreference::Unset) {
+        system_console_encoding()
+    } else {
+        None
+    };
+    decode_bytes_with_system_fallback_and_encoding(bytes, pref, sys)
+}
+
+fn decode_bytes_with_system_fallback_and_encoding(
+    bytes: &[u8],
+    pref: FallbackPreference,
+    sys_fallback: Option<&'static Encoding>,
+) -> (DecodedText, SourceEncoding) {
+    if bytes.is_empty() {
+        return (
+            DecodedText {
+                text: String::new(),
+                invalid_sequences: 0,
+                is_binary: false,
+            },
+            SourceEncoding::Utf8,
+        );
+    }
+
+    if let FallbackPreference::Explicit(enc) = pref {
+        if is_utf16_encoding(enc)
+            && !bytes.starts_with(&[0xFF, 0xFE])
+            && !bytes.starts_with(&[0xFE, 0xFF])
+            && memchr::memchr(0, &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)]).is_some()
+        {
+            if let Some(decoded) = decode_utf16_if_text(bytes, enc) {
+                let src_enc = if std::ptr::eq(enc, UTF_16LE) {
+                    SourceEncoding::Utf16Le { bom: false }
+                } else {
+                    SourceEncoding::Utf16Be { bom: false }
+                };
+                return (
+                    DecodedText {
+                        text: decoded,
+                        invalid_sequences: 0,
+                        is_binary: false,
+                    },
+                    src_enc,
+                );
+            }
+        }
+    }
+
+    let err_offset = match std::str::from_utf8(bytes) {
+        Ok(valid) => {
+            return (
+                DecodedText {
+                    text: valid.to_string(),
+                    invalid_sequences: 0,
+                    is_binary: false,
+                },
+                SourceEncoding::Utf8,
+            );
+        }
+        Err(err) => err.valid_up_to(),
+    };
+
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        if let Some(decoded) = decode_utf16_if_text(&bytes[2..], UTF_16LE) {
+            return (
+                DecodedText {
+                    text: decoded,
+                    invalid_sequences: 0,
+                    is_binary: false,
+                },
+                SourceEncoding::Utf16Le { bom: true },
+            );
+        }
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        if let Some(decoded) = decode_utf16_if_text(&bytes[2..], UTF_16BE) {
+            return (
+                DecodedText {
+                    text: decoded,
+                    invalid_sequences: 0,
+                    is_binary: false,
+                },
+                SourceEncoding::Utf16Be { bom: true },
+            );
+        }
+    }
+
+    let head_probe = &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)];
+    let tail_end = err_offset
+        .saturating_add(FALLBACK_PROBE_BYTES)
+        .min(bytes.len());
+    let non_utf8_probe = &bytes[err_offset..tail_end];
+    let has_nul =
+        memchr::memchr(0, head_probe).is_some() || memchr::memchr(0, non_utf8_probe).is_some();
+
+    match pref {
+        FallbackPreference::Explicit(enc) => {
+            if is_utf16_encoding(enc) || !has_nul {
+                let (cow, had_errors) = enc.decode_without_bom_handling(bytes);
+                let invalid = if had_errors && !has_nul { 1 } else { 0 };
+                let src_enc = if std::ptr::eq(enc, UTF_16LE) {
+                    SourceEncoding::Utf16Le { bom: false }
+                } else if std::ptr::eq(enc, UTF_16BE) {
+                    SourceEncoding::Utf16Be { bom: false }
+                } else {
+                    SourceEncoding::Codepage(enc)
+                };
+                return (
+                    DecodedText {
+                        text: cow.into_owned(),
+                        invalid_sequences: invalid,
+                        is_binary: false,
+                    },
+                    src_enc,
+                );
+            }
+        }
+        FallbackPreference::Unset => {
+            if !has_nul {
+                if let Some(sys_enc) = sys_fallback {
+                    if probe_needs_fallback(
+                        non_utf8_probe,
+                        tail_end >= bytes.len(),
+                        sys_enc,
+                        false,
+                    ) {
+                        let (cow, _) = sys_enc.decode_without_bom_handling(bytes);
+                        return (
+                            DecodedText {
+                                text: cow.into_owned(),
+                                invalid_sequences: 0,
+                                is_binary: false,
+                            },
+                            SourceEncoding::Codepage(sys_enc),
+                        );
+                    }
+                }
+            }
+        }
+        FallbackPreference::Disabled => {}
+    }
+
+    let report = !has_nul && !matches!(pref, FallbackPreference::Disabled);
+    (decode_utf8_lossy_counted(bytes, report, has_nul), SourceEncoding::Utf8)
+}
+
+/// Encodes edited text back into its detected `SourceEncoding` without silent lossy conversion.
+pub(crate) fn encode_text_for_source(text: &str, enc: SourceEncoding) -> Result<Vec<u8>, String> {
+    match enc {
+        SourceEncoding::Utf8 => Ok(text.as_bytes().to_vec()),
+        SourceEncoding::Utf16Le { bom } => {
+            let mut out = Vec::with_capacity(text.len() * 2 + if bom { 2 } else { 0 });
+            if bom {
+                out.extend_from_slice(&[0xFF, 0xFE]);
+            }
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            Ok(out)
+        }
+        SourceEncoding::Utf16Be { bom } => {
+            let mut out = Vec::with_capacity(text.len() * 2 + if bom { 2 } else { 0 });
+            if bom {
+                out.extend_from_slice(&[0xFE, 0xFF]);
+            }
+            for u in text.encode_utf16() {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            Ok(out)
+        }
+        SourceEncoding::Codepage(cp) => {
+            let (cow, _, had_unmappable) = cp.encode(text);
+            if had_unmappable {
+                return Err(format!(
+                    "edited text contains characters unrepresentable in {}",
+                    cp.name()
+                ));
+            }
+            Ok(cow.into_owned())
+        }
+    }
+}
+
 /// Decodes raw bytes with `pref` and optional live Windows console/OEM/CJK-ACP fallback.
 pub(crate) fn decode_bytes_smart(
     bytes: &[u8],

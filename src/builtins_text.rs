@@ -18,8 +18,9 @@ use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::output;
 use crate::runner_win;
 use crate::shell::{
-    arg_strings, dispatch_subcommand, format_path_display, lookup_env_ci, read_text_inputs,
-    stdin_is_connected, utc_ymdhms_from_secs, ExecCtx, ExecStats, PathAccess,
+    arg_strings, dispatch_subcommand, format_path_display, lookup_env_ci, raw_implies_dir_target,
+    read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
+    validate_safe_write_path_components, ExecCtx, ExecStats, PathAccess, RegexClassState,
 };
 use crate::workspace_cache;
 
@@ -675,6 +676,11 @@ pub(crate) fn run_tee_sync(
     let _ = stdout.write_all(&data);
     let mut code = 0;
     for f in files {
+        if raw_implies_dir_target(&f) {
+            let _ = stderr.write_line(&format!("tee: {f}: Is a directory"));
+            code = 1;
+            continue;
+        }
         let clean = match ctx.resolve_path(cwd, &f, PathAccess::Write) {
             Ok(c) => c,
             Err(msg) => {
@@ -683,6 +689,11 @@ pub(crate) fn run_tee_sync(
                 continue;
             }
         };
+        if let Err(e) = validate_safe_write_path_components(&clean, true) {
+            let _ = stderr.write_line(&format!("tee: {f}: {e}"));
+            code = 1;
+            continue;
+        }
         let res = if append {
             OpenOptions::new().create(true).append(true).open(&clean)
         } else {
@@ -868,8 +879,13 @@ pub(crate) fn run_xargs_sync(
     }
     let null_sep = parsed.has("null");
     let no_run_empty = parsed.has("no_run_empty");
+    let trace = parsed.has("trace");
     let max_args = parsed.last_usize("max_args");
     let replace_str = parsed.last_str("replace").map(str::to_string);
+    if replace_str.as_deref() == Some("") {
+        let _ = stderr.write_line("xargs: replace-str must not be empty");
+        return 1;
+    }
     let max_procs: usize = match parsed.last_usize("max_procs") {
         Some(0) => std::thread::available_parallelism()
             .map(|n| n.get())
@@ -891,13 +907,28 @@ pub(crate) fn run_xargs_sync(
     let items = split_xargs_items(&data, null_sep, replace_str.is_some(), ctx);
     let (cmd_name, base_args): (String, Vec<String>) = if let Some(first) = pos.first() {
         (first.clone(), pos[1..].to_vec())
+    } else if let Some(ref repl) = replace_str {
+        ("echo".to_string(), vec![repl.clone()])
     } else {
         ("echo".to_string(), Vec::new())
+    };
+
+    let format_trace = |c: &str, inv_args: &[String]| -> String {
+        let mut line = String::from(c);
+        for a in inv_args {
+            line.push(' ');
+            line.push_str(a);
+        }
+        line.push('\n');
+        line
     };
 
     if items.is_empty() {
         if no_run_empty || replace_str.is_some() {
             return 0;
+        }
+        if trace {
+            let _ = stderr.write_all(format_trace(&cmd_name, &base_args).as_bytes());
         }
         let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &base_args, cwd, env, ctx, None);
         if used_ext {
@@ -911,27 +942,35 @@ pub(crate) fn run_xargs_sync(
         };
     }
 
-    let invocations: Vec<Vec<String>> = if let Some(ref repl) = replace_str {
+    let invocations: Vec<(String, Vec<String>)> = if let Some(ref repl) = replace_str {
         items
             .into_iter()
             .map(|item| {
-                base_args
+                let c = cmd_name.replace(repl, &item);
+                let a = base_args
                     .iter()
-                    .map(|a| a.replace(repl, &item))
-                    .collect::<Vec<_>>()
+                    .map(|arg| arg.replace(repl, &item))
+                    .collect::<Vec<_>>();
+                (c, a)
             })
             .collect()
     } else {
         chunk_xargs_args(&base_args, &items, max_args)
+            .into_iter()
+            .map(|a| (cmd_name.clone(), a))
+            .collect()
     };
 
     let mut overall_code = 0;
     if max_procs <= 1 || invocations.len() <= 1 {
-        for inv in invocations {
+        for (inv_cmd, inv_args) in invocations {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return 124;
             }
-            let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &inv, cwd, env, ctx, None);
+            if trace {
+                let _ = stderr.write_all(format_trace(&inv_cmd, &inv_args).as_bytes());
+            }
+            let (code, o, e, used_ext) = dispatch_subcommand(&inv_cmd, &inv_args, cwd, env, ctx, None);
             if used_ext {
                 ctx.stats.used_external.store(true, Ordering::Relaxed);
             }
@@ -954,9 +993,20 @@ pub(crate) fn run_xargs_sync(
                         break;
                     }
                     let next = queue.lock().pop_front();
-                    let Some((idx, inv)) = next else { break };
-                    let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &inv, cwd, env, ctx, None);
-                    results.lock().push((idx, code, o, e, used_ext));
+                    let Some((idx, (inv_cmd, inv_args))) = next else { break };
+                    let trace_prefix = if trace {
+                        format_trace(&inv_cmd, &inv_args)
+                    } else {
+                        String::new()
+                    };
+                    let (code, o, e, used_ext) =
+                        dispatch_subcommand(&inv_cmd, &inv_args, cwd, env, ctx, None);
+                    let combined_err = if trace_prefix.is_empty() {
+                        e
+                    } else {
+                        format!("{trace_prefix}{e}")
+                    };
+                    results.lock().push((idx, code, o, combined_err, used_ext));
                 });
             }
         });
@@ -1652,6 +1702,16 @@ pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
                 }
             }
         } else if !no_create {
+            if raw_implies_dir_target(&a) {
+                err.push_str(&format!("touch: cannot touch '{a}': No such file or directory\n"));
+                code = 1;
+                continue;
+            }
+            if let Err(e) = validate_safe_write_path_components(&clean, false) {
+                err.push_str(&format!("touch: {a}: {e}\n"));
+                code = 1;
+                continue;
+            }
             match OpenOptions::new().create(true).write(true).truncate(false).open(&clean) {
                 Ok(_) => workspace_cache::global().invalidate_file_mutation(&clean, true),
                 Err(e) => {
@@ -2195,13 +2255,35 @@ pub(crate) fn run_which_sync(
             String::new(),
         );
     }
+    let all = parsed.has("all");
     let silent = parsed.has("silent");
     let names = parsed.into_positionals();
     let mut code = 0;
     let mut out = String::new();
     let mut err = String::new();
     for name in &names {
-        if crate::shell::is_builtin_name(name) {
+        let is_builtin = crate::shell::is_builtin_name(name);
+        if all {
+            let mut found = false;
+            if is_builtin {
+                found = true;
+                if !silent {
+                    out.push_str(&format!("{name}: fastsh built-in\n"));
+                }
+            }
+            for p in runner_win::resolve_all_executables(std::ffi::OsStr::new(name), cwd, env) {
+                found = true;
+                if !silent {
+                    out.push_str(&format!("{}\n", p.to_string_lossy().replace('\\', "/")));
+                }
+            }
+            if !found {
+                if !silent {
+                    err.push_str(&format!("{name} not found\n"));
+                }
+                code = 1;
+            }
+        } else if is_builtin {
             if !silent {
                 out.push_str(&format!("{name}: fastsh built-in\n"));
             }
@@ -3313,11 +3395,14 @@ fn unescape_awk_string(raw: &str) -> String {
     out
 }
 
+const MAX_AWK_REGEX_CACHE: usize = 256;
+
 struct AwkVm {
     vars: HashMap<String, AwkVal>,
     arrays: HashMap<String, HashMap<String, AwkVal>>,
     pinned: u8,
     fields: Vec<AwkVal>,
+    field_count: usize,
     nr: usize,
     fnr: usize,
     fs: String,
@@ -3328,7 +3413,7 @@ struct AwkVm {
     break_flag: bool,
     continue_flag: bool,
     exit_code: Option<i32>,
-    regex_cache: HashMap<String, Result<grep_regex::RegexMatcher, String>>,
+    regex_cache: HashMap<String, Result<Arc<grep_regex::RegexMatcher>, String>>,
     stats: Option<Arc<ExecStats>>,
 }
 
@@ -3339,6 +3424,7 @@ impl Default for AwkVm {
             arrays: HashMap::new(),
             pinned: 0,
             fields: Vec::new(),
+            field_count: 0,
             nr: 0,
             fnr: 0,
             fs: " ".to_string(),
@@ -3362,52 +3448,102 @@ impl AwkVm {
             .is_some_and(|s| s.abort_flag.load(Ordering::Relaxed))
     }
 
+    fn get_or_compile_regex(&mut self, pat: &str) -> Result<Arc<grep_regex::RegexMatcher>, String> {
+        if let Some(cached) = self.regex_cache.get(pat) {
+            return cached.clone();
+        }
+        let compiled = RegexMatcherBuilder::new()
+            .build(pat)
+            .map(Arc::new)
+            .map_err(|e| format!("awk: invalid regex /{pat}/: {e}"));
+        if self.regex_cache.len() >= MAX_AWK_REGEX_CACHE {
+            self.regex_cache.clear();
+        }
+        self.regex_cache.insert(pat.to_string(), compiled.clone());
+        compiled
+    }
+
+    fn write_field_slot(fields: &mut Vec<AwkVal>, cursor: &mut usize, part: &str) {
+        let idx = *cursor;
+        *cursor += 1;
+        if idx >= fields.len() {
+            fields.push(AwkVal::from_input(part.to_string()));
+            return;
+        }
+        let old = std::mem::replace(&mut fields[idx], AwkVal::Uninit);
+        let buf = match old {
+            AwkVal::Str(mut s) | AwkVal::NumStr(mut s, _) => {
+                s.clear();
+                s.push_str(part);
+                s
+            }
+            AwkVal::Uninit | AwkVal::Num(_) => part.to_string(),
+        };
+        fields[idx] = AwkVal::from_input(buf);
+    }
+
     fn split_fields(&mut self, line: &str) {
-        self.fields.clear();
-        self.fields.push(AwkVal::from_input(line.to_string()));
+        let mut cursor = 0usize;
+        Self::write_field_slot(&mut self.fields, &mut cursor, line);
         if self.fs == " " {
             for part in line.split_whitespace() {
-                self.fields.push(AwkVal::from_input(part.to_string()));
+                Self::write_field_slot(&mut self.fields, &mut cursor, part);
             }
         } else if self.fs.chars().count() == 1 {
             if !line.is_empty() {
                 let delim = self.fs.chars().next().unwrap();
                 for part in line.split(delim) {
-                    self.fields.push(AwkVal::from_input(part.to_string()));
+                    Self::write_field_slot(&mut self.fields, &mut cursor, part);
                 }
             }
-        } else if let Ok(rm) = RegexMatcherBuilder::new().build(&self.fs) {
-            if !line.is_empty() {
-                let mut last = 0usize;
-                let _ = rm.find_iter(line.as_bytes(), |m| {
-                    if let Some(seg) = line.get(last..m.start()) {
-                        self.fields.push(AwkVal::from_input(seg.to_string()));
-                        last = m.end();
-                        true
-                    } else {
-                        false
-                    }
-                });
-                self.fields
-                    .push(AwkVal::from_input(line.get(last..).unwrap_or("").to_string()));
+        } else {
+            let fs_pat = self.fs.clone();
+            if let Ok(rm) = self.get_or_compile_regex(&fs_pat) {
+                if !line.is_empty() {
+                    let mut last = 0usize;
+                    let _ = rm.find_iter(line.as_bytes(), |m| {
+                        if let Some(seg) = line.get(last..m.start()) {
+                            Self::write_field_slot(&mut self.fields, &mut cursor, seg);
+                            last = m.end();
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    Self::write_field_slot(
+                        &mut self.fields,
+                        &mut cursor,
+                        line.get(last..).unwrap_or(""),
+                    );
+                }
+            } else if !line.is_empty() {
+                for part in line.split(&fs_pat) {
+                    Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                }
             }
-        } else if !line.is_empty() {
-            for part in line.split(&self.fs) {
-                self.fields.push(AwkVal::from_input(part.to_string()));
-            }
+        }
+        self.field_count = cursor;
+        if self.fields.len() > 4096 && cursor < 128 {
+            self.fields.truncate(128);
+            self.fields.shrink_to(128);
         }
         self.pinned &= !awk_pin("NF");
     }
 
     fn field_val(&self, idx: usize) -> AwkVal {
-        self.fields.get(idx).cloned().unwrap_or(AwkVal::Uninit)
+        if idx < self.field_count {
+            self.fields[idx].clone()
+        } else {
+            AwkVal::Uninit
+        }
     }
 
     fn field_str(&self, idx: usize) -> Cow<'_, str> {
-        self.fields
-            .get(idx)
-            .map(AwkVal::to_awk_str)
-            .unwrap_or(Cow::Borrowed(""))
+        if idx < self.field_count {
+            self.fields[idx].to_awk_str()
+        } else {
+            Cow::Borrowed("")
+        }
     }
 
     fn set_field(&mut self, idx: usize, val: AwkVal) {
@@ -3416,17 +3552,24 @@ impl AwkVm {
             self.split_fields(&s);
             return;
         }
-        if idx >= self.fields.len() {
-            self.fields.resize(idx + 1, AwkVal::Str(String::new()));
+        if idx >= self.field_count {
+            if self.fields.len() <= idx {
+                self.fields.resize(idx + 1, AwkVal::Str(String::new()));
+            }
+            for slot in &mut self.fields[self.field_count..idx] {
+                *slot = AwkVal::Str(String::new());
+            }
+            self.field_count = idx + 1;
         }
         self.fields[idx] = val;
-        let rebuilt = self.fields[1..]
+        let rebuilt = self.fields[1..self.field_count]
             .iter()
             .map(|v| v.to_awk_str())
             .collect::<Vec<_>>()
             .join(&self.ofs);
-        if self.fields.is_empty() {
+        if self.field_count == 0 {
             self.fields.push(AwkVal::Str(rebuilt));
+            self.field_count = 1;
         } else {
             self.fields[0] = AwkVal::from_input(rebuilt);
         }
@@ -3439,7 +3582,7 @@ impl AwkVm {
             let n = match name {
                 "NR" => self.nr as f64,
                 "FNR" => self.fnr as f64,
-                _ => self.fields.len().saturating_sub(1) as f64,
+                _ => self.field_count.saturating_sub(1) as f64,
             };
             return AwkVal::Num(n);
         }
@@ -3459,6 +3602,10 @@ impl AwkVm {
             self.ofs = val.to_awk_str().into_owned();
         } else if name == "SUBSEP" {
             self.subsep = val.to_awk_str().into_owned();
+        } else if name == "NR" {
+            self.nr = awk_record_no_seed(&val);
+        } else if name == "FNR" {
+            self.fnr = awk_record_no_seed(&val);
         }
         self.vars.insert(name, val);
     }
@@ -3476,17 +3623,8 @@ impl AwkVm {
     }
 
     fn match_regex(&mut self, pat: &str, hay: &str) -> Result<bool, String> {
-        if !self.regex_cache.contains_key(pat) {
-            let compiled = RegexMatcherBuilder::new()
-                .build(pat)
-                .map_err(|e| format!("awk: invalid regex /{pat}/: {e}"));
-            self.regex_cache.insert(pat.to_string(), compiled);
-        }
-        match self.regex_cache.get(pat) {
-            Some(Ok(rm)) => Ok(rm.is_match(hay.as_bytes()).unwrap_or(false)),
-            Some(Err(e)) => Err(e.clone()),
-            None => Ok(false),
-        }
+        let rm = self.get_or_compile_regex(pat)?;
+        Ok(rm.is_match(hay.as_bytes()).unwrap_or(false))
     }
 
     fn eval_keys(&mut self, keys: &[AwkExpr], depth: usize) -> Result<String, String> {
@@ -3782,7 +3920,7 @@ impl AwkVm {
                     AwkExpr::Regex(r) => r.clone(),
                     other => self.eval_expr(other, depth + 1)?.to_awk_str().into_owned(),
                 };
-                if let Ok(rm) = RegexMatcherBuilder::new().build(&pat) {
+                if let Ok(rm) = self.get_or_compile_regex(&pat) {
                     if let Ok(Some(m)) = rm.find(hay.as_bytes()) {
                         if hay.is_char_boundary(m.start()) && hay.is_char_boundary(m.end()) {
                             let rstart = hay[..m.start()].chars().count() + 1;
@@ -3817,7 +3955,7 @@ impl AwkVm {
                 } else if !force_regex && sep.chars().count() == 1 {
                     let delim = sep.chars().next().unwrap();
                     s.split(delim).map(|x| x.to_string()).collect()
-                } else if let Ok(rm) = RegexMatcherBuilder::new().build(&sep) {
+                } else if let Ok(rm) = self.get_or_compile_regex(&sep) {
                     let mut list = Vec::new();
                     let mut last = 0usize;
                     let _ = rm.find_iter(s.as_bytes(), |m| {
@@ -3884,7 +4022,7 @@ impl AwkVm {
 
                 let mut count = 0usize;
                 let mut res = String::new();
-                if let Ok(rm) = RegexMatcherBuilder::new().build(&pat) {
+                if let Ok(rm) = self.get_or_compile_regex(&pat) {
                     let mut last = 0usize;
                     let _ = rm.find_iter(orig.as_bytes(), |m| {
                         let (Some(prefix), Some(matched)) =
@@ -4081,6 +4219,15 @@ fn awk_pin(name: &str) -> u8 {
     }
 }
 
+fn awk_record_no_seed(val: &AwkVal) -> usize {
+    let n = val.as_num();
+    if n.is_finite() && n > 0.0 {
+        n as usize
+    } else {
+        0
+    }
+}
+
 fn fmt_awk_num(v: f64) -> String {
     let v = norm_zero(v);
     if v.is_finite() && (v - v.round()).abs() < 1e-12 && v.abs() < 1e15 {
@@ -4261,20 +4408,23 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
             i += 1;
             let mut r = String::new();
             let mut closed = false;
+            let mut class_state = RegexClassState::default();
             while i < bytes.len() {
                 let c = src[i..].chars().next().unwrap();
                 i += c.len_utf8();
-                if c == '/' {
+                if c == '/' && !class_state.in_class() {
                     closed = true;
                     break;
                 } else if c == '\\' && i < bytes.len() {
                     let n = src[i..].chars().next().unwrap();
                     i += n.len_utf8();
-                    if n != '/' {
+                    if n != '/' || class_state.in_class() {
                         r.push('\\');
                     }
                     r.push(n);
                 } else {
+                    let next_c = src[i..].chars().next();
+                    class_state.step(c, next_c);
                     r.push(c);
                 }
             }
@@ -5398,13 +5548,15 @@ pub(crate) fn run_awk_sync(
             ctx.record_lossy_replacements(dec_in.invalid_sequences);
             let text = dec_in.text;
             vm.fnr = 0;
+            vm.pinned &= !awk_pin("FNR");
             for raw_line in text.lines() {
                 if vm.exit_code.is_some() || vm.aborted() {
                     break;
                 }
                 let line = raw_line.trim_end_matches('\r');
-                vm.nr += 1;
-                vm.fnr += 1;
+                vm.nr = vm.nr.saturating_add(1);
+                vm.fnr = vm.fnr.saturating_add(1);
+                vm.pinned &= !(awk_pin("NR") | awk_pin("FNR"));
                 vm.next_flag = false;
                 vm.split_fields(line);
 

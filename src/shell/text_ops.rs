@@ -14,7 +14,10 @@ use crate::atomic_fs::write_atomic_safe;
 use crate::diff::{self, DiffOp};
 use crate::workspace_cache;
 
-use super::fence::{check_path_within_root_access, ExecCtx, PathAccess};
+use super::fence::{
+    check_path_within_root_access, raw_implies_dir_target, validate_safe_write_path_components,
+    ExecCtx, PathAccess,
+};
 use super::fs_ops::{arg_strings, read_text_inputs};
 
 // ============================================================================
@@ -590,6 +593,10 @@ pub(super) fn run_uniq_sync(
         }
     }
     if let Some(out_raw) = output_file {
+        if raw_implies_dir_target(&out_raw) {
+            let _ = stderr.write_line(&format!("uniq: {out_raw}: Is a directory"));
+            return 2;
+        }
         let resolved = match ctx.resolve_path(cwd, &out_raw, PathAccess::Write) {
             Ok(p) => p,
             Err(msg) => {
@@ -597,6 +604,10 @@ pub(super) fn run_uniq_sync(
                 return 1;
             }
         };
+        if let Err(e) = validate_safe_write_path_components(&resolved, false) {
+            let _ = stderr.write_line(&format!("uniq: {out_raw}: {e}"));
+            return 2;
+        }
         if let Err(e) = write_atomic_safe(&resolved, out.as_bytes(), ctx.root.as_deref(), true) {
             let _ = stderr.write_line(&format!("uniq: {out_raw}: {e}"));
             return if e.kind() == std::io::ErrorKind::PermissionDenied { 1 } else { 2 };
@@ -722,6 +733,82 @@ struct SedRule {
     action: SedAction,
 }
 
+/// Shared POSIX bracket-expression (`[...]`, `[]...]`, `[^]...]`, `[:...:]`, `[....]`, `[=..=]`)
+/// state machine used by `sed` address/substitution scanners, BRE->ERE conversion, and `awk` regex
+/// tokenization so delimiters like `/` inside `[...]` never terminate regex literals prematurely.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct RegexClassState {
+    in_class: bool,
+    at_start: bool,
+    after_caret: bool,
+    posix_inner: Option<char>,
+    posix_closing: bool,
+}
+
+impl RegexClassState {
+    #[inline]
+    pub(crate) fn in_class(&self) -> bool {
+        self.in_class
+    }
+
+    pub(crate) fn step(&mut self, ch: char, next: Option<char>) {
+        if !self.in_class {
+            if ch == '[' {
+                self.in_class = true;
+                self.at_start = true;
+                self.after_caret = false;
+                self.posix_inner = None;
+                self.posix_closing = false;
+            }
+            return;
+        }
+        if let Some(marker) = self.posix_inner {
+            if self.posix_closing && ch == ']' {
+                self.posix_inner = None;
+                self.posix_closing = false;
+            } else {
+                self.posix_closing = ch == marker;
+            }
+            self.at_start = false;
+            self.after_caret = false;
+            return;
+        }
+        if self.at_start {
+            if ch == '^' {
+                self.at_start = false;
+                self.after_caret = true;
+                return;
+            }
+            self.at_start = false;
+            if ch == ']' {
+                return;
+            }
+            if ch == '[' && matches!(next, Some(':' | '.' | '=')) {
+                self.posix_inner = next;
+                self.posix_closing = false;
+            }
+            return;
+        }
+        if self.after_caret {
+            self.after_caret = false;
+            if ch == ']' {
+                return;
+            }
+            if ch == '[' && matches!(next, Some(':' | '.' | '=')) {
+                self.posix_inner = next;
+                self.posix_closing = false;
+            }
+            return;
+        }
+        if ch == '[' && matches!(next, Some(':' | '.' | '=')) {
+            self.posix_inner = next;
+            self.posix_closing = false;
+        } else if ch == ']' {
+            self.in_class = false;
+        }
+    }
+}
+
 fn parse_sed_regex_addr<'a>(
     s: &'a str,
     extended: bool,
@@ -731,20 +818,23 @@ fn parse_sed_regex_addr<'a>(
         .strip_prefix('/')
         .ok_or_else(|| "sed: expected '/' for regex address".to_string())?;
     let mut pat = String::new();
-    let mut chars = rest_after_slash.char_indices();
+    let mut chars = rest_after_slash.char_indices().peekable();
     let mut end_idx = None;
+    let mut class_state = RegexClassState::default();
     while let Some((idx, ch)) = chars.next() {
         if ch == '\\' {
             if let Some((_, next_ch)) = chars.next() {
-                if next_ch != '/' {
+                if next_ch != '/' || class_state.in_class() {
                     pat.push('\\');
                 }
                 pat.push(next_ch);
             }
-        } else if ch == '/' {
+        } else if ch == '/' && !class_state.in_class() {
             end_idx = Some(idx + 1);
             break;
         } else {
+            let next_ch = chars.peek().map(|&(_, c)| c);
+            class_state.step(ch, next_ch);
             pat.push(ch);
         }
     }
@@ -819,13 +909,18 @@ fn parse_sed_addr_prefix<'a>(
     Ok((SedAddr::Single(first_ep), rest))
 }
 
-fn parse_delimited_part(s: &str, delim: char) -> Result<(String, &str), String> {
+fn parse_delimited_part(
+    s: &str,
+    delim: char,
+    track_classes: bool,
+) -> Result<(String, &str), String> {
     let mut out = String::new();
-    let mut chars = s.char_indices();
+    let mut chars = s.char_indices().peekable();
+    let mut class_state = RegexClassState::default();
     while let Some((idx, ch)) = chars.next() {
         if ch == '\\' {
             if let Some((_, next_ch)) = chars.next() {
-                if next_ch == delim {
+                if next_ch == delim && !(track_classes && class_state.in_class()) {
                     out.push(delim);
                 } else {
                     out.push('\\');
@@ -834,9 +929,13 @@ fn parse_delimited_part(s: &str, delim: char) -> Result<(String, &str), String> 
             } else {
                 out.push('\\');
             }
-        } else if ch == delim {
+        } else if ch == delim && !(track_classes && class_state.in_class()) {
             return Ok((out, &s[idx + ch.len_utf8()..]));
         } else {
+            if track_classes {
+                let next_ch = chars.peek().map(|&(_, c)| c);
+                class_state.step(ch, next_ch);
+            }
             out.push(ch);
         }
     }
@@ -846,11 +945,11 @@ fn parse_delimited_part(s: &str, delim: char) -> Result<(String, &str), String> 
 fn bre_to_ere_parens(pat: &str) -> String {
     let mut out = String::with_capacity(pat.len());
     let mut chars = pat.chars().peekable();
-    let mut in_class = false;
+    let mut class_state = RegexClassState::default();
     while let Some(ch) = chars.next() {
         if ch == '\\' {
             match chars.next() {
-                Some(esc @ ('(' | ')' | '{' | '}' | '+' | '?' | '|')) if !in_class => {
+                Some(esc @ ('(' | ')' | '{' | '}' | '+' | '?' | '|')) if !class_state.in_class() => {
                     out.push(esc)
                 }
                 Some(next) => {
@@ -859,16 +958,12 @@ fn bre_to_ere_parens(pat: &str) -> String {
                 }
                 None => out.push('\\'),
             }
-        } else if ch == '[' && !in_class {
-            in_class = true;
-            out.push(ch);
-        } else if ch == ']' && in_class {
-            in_class = false;
-            out.push(ch);
-        } else if matches!(ch, '(' | ')' | '{' | '}' | '+' | '?' | '|') && !in_class {
+        } else if matches!(ch, '(' | ')' | '{' | '}' | '+' | '?' | '|') && !class_state.in_class() {
             out.push('\\');
             out.push(ch);
         } else {
+            let next_ch = chars.peek().copied();
+            class_state.step(ch, next_ch);
             out.push(ch);
         }
     }
@@ -920,8 +1015,8 @@ fn parse_sed_script(
                     .next()
                     .ok_or("sed: missing delimiter after 's'")?;
                 let after_d1 = &after_s[delim.len_utf8()..];
-                let (pat, after_pat) = parse_delimited_part(after_d1, delim)?;
-                let (repl, after_repl) = parse_delimited_part(after_pat, delim)?;
+                let (pat, after_pat) = parse_delimited_part(after_d1, delim, delim != '[')?;
+                let (repl, after_repl) = parse_delimited_part(after_pat, delim, false)?;
                 let flag_end = after_repl
                     .find(|c: char| !c.is_ascii_alphanumeric())
                     .unwrap_or(after_repl.len());
@@ -1028,20 +1123,18 @@ fn expand_sed_replacement(repl: &str, bytes: &[u8], caps: &impl Captures) -> Str
 fn apply_sed_sub(
     line: &str,
     matcher: &grep_regex::RegexMatcher,
+    caps: &mut grep_regex::RegexCaptures,
     repl: &str,
     global: bool,
     nth: Option<usize>,
 ) -> (String, bool) {
-    let Ok(mut caps) = matcher.new_captures() else {
-        return (line.to_string(), false);
-    };
     let mut out = Vec::with_capacity(line.len());
     let mut last_end = 0usize;
     let mut matched = false;
     let mut occurrence = 0usize;
     let bytes = line.as_bytes();
 
-    let _ = matcher.captures_iter(bytes, &mut caps, |c| {
+    let _ = matcher.captures_iter(bytes, caps, |c| {
         let Some(full) = c.get(0) else {
             return false;
         };
@@ -1128,6 +1221,13 @@ pub(super) fn run_sed_sync(
         let total = lines.len();
         let mut out = String::new();
         let mut range_active = vec![false; rules.len()];
+        let mut rule_caps: Vec<Option<grep_regex::RegexCaptures>> = rules
+            .iter()
+            .map(|r| match &r.action {
+                SedAction::Sub { matcher, .. } => matcher.new_captures().ok(),
+                _ => None,
+            })
+            .collect();
         for (idx, raw_line) in lines.into_iter().enumerate() {
             let lnum = idx + 1;
             let mut line = raw_line;
@@ -1160,12 +1260,14 @@ pub(super) fn run_sed_sync(
                         nth,
                         print_on_match,
                     } => {
-                        let (new_line, changed) =
-                            apply_sed_sub(&line, matcher, repl, *global, *nth);
-                        line = new_line;
-                        if changed && *print_on_match {
-                            out.push_str(&line);
-                            out.push_str(eol);
+                        if let Some(caps) = rule_caps[rule_idx].as_mut() {
+                            let (new_line, changed) =
+                                apply_sed_sub(&line, matcher, caps, repl, *global, *nth);
+                            line = new_line;
+                            if changed && *print_on_match {
+                                out.push_str(&line);
+                                out.push_str(eol);
+                            }
                         }
                     }
                 }
@@ -1190,6 +1292,11 @@ pub(super) fn run_sed_sync(
         }
         let mut code = 0;
         for f in &files {
+            if raw_implies_dir_target(f) {
+                let _ = stderr.write_line(&format!("sed: {f}: Is a directory"));
+                code = 2;
+                continue;
+            }
             let clean = match ctx.resolve_path(cwd, f, PathAccess::Write) {
                 Ok(c) => c,
                 Err(msg) => {
@@ -1198,8 +1305,26 @@ pub(super) fn run_sed_sync(
                     continue;
                 }
             };
-            match std::fs::read_to_string(&clean) {
-                Ok(raw) => {
+            if let Err(e) = validate_safe_write_path_components(&clean, false) {
+                let _ = stderr.write_line(&format!("sed: {f}: {e}"));
+                code = 2;
+                continue;
+            }
+            match std::fs::read(&clean) {
+                Ok(raw_bytes) => {
+                    let (decoded, src_enc) = crate::encoding::decode_bytes_smart_with_encoding(
+                        &raw_bytes,
+                        ctx.fallback_preference(),
+                        true,
+                    );
+                    if decoded.is_binary {
+                        let _ = stderr.write_line(&format!(
+                            "sed: {f}: refusing to edit binary file in-place"
+                        ));
+                        code = 2;
+                        continue;
+                    }
+                    ctx.record_lossy_replacements(decoded.invalid_sequences);
                     if !backup_ext.is_empty() {
                         let mut bak_os = clean.as_os_str().to_os_string();
                         bak_os.push(&backup_ext);
@@ -1218,19 +1343,28 @@ pub(super) fn run_sed_sync(
                             None => bak_cand,
                         };
                         if let Err(e) =
-                            write_atomic_safe(&bak_path, raw.as_bytes(), ctx.root.as_deref(), true)
+                            write_atomic_safe(&bak_path, &raw_bytes, ctx.root.as_deref(), true)
                         {
                             let _ = stderr.write_line(&format!("sed: {f}{backup_ext}: {e}"));
                             code = 2;
                             continue;
                         }
                     }
+                    let raw = decoded.text;
                     let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
                     let trailing_nl = raw.is_empty() || raw.ends_with('\n');
                     let lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
                     let updated = apply_lines(lines, eol, trailing_nl);
+                    let encoded = match crate::encoding::encode_text_for_source(&updated, src_enc) {
+                        Ok(b) => b,
+                        Err(msg) => {
+                            let _ = stderr.write_line(&format!("sed: {f}: {msg}"));
+                            code = 2;
+                            continue;
+                        }
+                    };
                     if let Err(e) =
-                        write_atomic_safe(&clean, updated.as_bytes(), ctx.root.as_deref(), true)
+                        write_atomic_safe(&clean, &encoded, ctx.root.as_deref(), true)
                     {
                         let _ = stderr.write_line(&format!("sed: {f}: {e}"));
                         code = if e.kind() == std::io::ErrorKind::PermissionDenied { 1 } else { 2 };

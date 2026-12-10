@@ -6,6 +6,7 @@ mod builtins_text;
 mod diff;
 mod digest;
 mod encoding;
+mod hash_ops;
 mod install;
 mod metrics;
 mod output;

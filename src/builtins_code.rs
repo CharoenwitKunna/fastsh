@@ -1,4 +1,5 @@
-use std::collections::BTreeMap;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -8,7 +9,10 @@ use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
-use serde_json::{Map, Number, Value};
+use serde::de::{self, MapAccess, SeqAccess, Visitor};
+use serde::ser::{SerializeMap, SerializeSeq};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Number;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::shell::search::{WalkConfig, WorkspaceWalk};
@@ -16,7 +20,298 @@ use crate::shell::{arg_strings, canonicalize_clean, format_path_display, ExecCtx
 use crate::workspace_cache;
 
 const MAX_JQ_DEPTH: usize = 64;
+const MAX_JQ_REGEX_CACHE: usize = 64;
 const MAX_OUTLINE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+// ============================================================================
+// Insertion-ordered JSON value for `jq` (zero extra crates, O(1) on large maps)
+// ============================================================================
+
+const JQ_MAP_INDEX_THRESHOLD: usize = 16;
+
+#[derive(Clone, Debug, Default)]
+struct JqMap {
+    entries: Vec<(String, Value)>,
+    // Boxed so small (<16-key) objects stay 32B instead of 72B on the heap.
+    #[allow(clippy::box_collection)]
+    index: Option<Box<HashMap<String, usize>>>,
+}
+
+impl JqMap {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn ensure_index(&mut self) {
+        if self.index.is_none() && self.entries.len() >= JQ_MAP_INDEX_THRESHOLD {
+            let mut idx = HashMap::with_capacity(self.entries.len() * 2);
+            for (i, (k, _)) in self.entries.iter().enumerate() {
+                idx.insert(k.clone(), i);
+            }
+            self.index = Some(Box::new(idx));
+        }
+    }
+
+    fn insert(&mut self, key: String, val: Value) {
+        if let Some(ref mut idx) = self.index {
+            if let Some(&pos) = idx.get(&key) {
+                self.entries[pos].1 = val;
+                return;
+            }
+            let pos = self.entries.len();
+            idx.insert(key.clone(), pos);
+            self.entries.push((key, val));
+            return;
+        }
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == &key) {
+            *existing = val;
+            return;
+        }
+        self.entries.push((key, val));
+        self.ensure_index();
+    }
+
+    fn get(&self, key: &str) -> Option<&Value> {
+        if let Some(ref idx) = self.index {
+            return idx.get(key).map(|&pos| &self.entries[pos].1);
+        }
+        self.entries
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v)
+    }
+
+    fn contains_key(&self, key: &str) -> bool {
+        self.get(key).is_some()
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn keys(&self) -> impl Iterator<Item = &String> {
+        self.entries.iter().map(|(k, _)| k)
+    }
+
+    fn values(&self) -> impl Iterator<Item = &Value> {
+        self.entries.iter().map(|(_, v)| v)
+    }
+
+    fn iter(&self) -> std::slice::Iter<'_, (String, Value)> {
+        self.entries.iter()
+    }
+
+    fn sort_keys_recursive(&mut self) {
+        self.entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (_, v) in &mut self.entries {
+            v.sort_keys_recursive();
+        }
+        if let Some(ref mut idx) = self.index {
+            idx.clear();
+            for (i, (k, _)) in self.entries.iter().enumerate() {
+                idx.insert(k.clone(), i);
+            }
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a JqMap {
+    type Item = &'a (String, Value);
+    type IntoIter = std::slice::Iter<'a, (String, Value)>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.iter()
+    }
+}
+
+#[derive(Clone, Debug)]
+enum Value {
+    Null,
+    Bool(bool),
+    Number(Number),
+    String(String),
+    Array(Vec<Value>),
+    Object(Box<JqMap>),
+}
+
+impl Value {
+    fn is_null(&self) -> bool {
+        matches!(self, Self::Null)
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            Self::Number(n) => n.as_f64(),
+            _ => None,
+        }
+    }
+
+    fn sort_keys_recursive(&mut self) {
+        match self {
+            Self::Array(arr) => {
+                for v in arr {
+                    v.sort_keys_recursive();
+                }
+            }
+            Self::Object(map) => map.sort_keys_recursive(),
+            _ => {}
+        }
+    }
+}
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        jq_eq(self, other)
+    }
+}
+
+impl Serialize for Value {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(b) => serializer.serialize_bool(*b),
+            Self::Number(n) => n.serialize(serializer),
+            Self::String(s) => serializer.serialize_str(s),
+            Self::Array(arr) => {
+                let mut seq = serializer.serialize_seq(Some(arr.len()))?;
+                for elem in arr {
+                    seq.serialize_element(elem)?;
+                }
+                seq.end()
+            }
+            Self::Object(map) => {
+                let mut m = serializer.serialize_map(Some(map.len()))?;
+                for (k, v) in map.iter() {
+                    m.serialize_entry(k, v)?;
+                }
+                m.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Value {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct JqVisitor;
+
+        impl<'de> Visitor<'de> for JqVisitor {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+                Ok(Value::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+                Ok(Value::Number(Number::from(v)))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+                Ok(Value::Number(Number::from(v)))
+            }
+
+            fn visit_f64<E: de::Error>(self, v: f64) -> Result<Value, E> {
+                Ok(Number::from_f64(v).map(Value::Number).unwrap_or(Value::Null))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Value, E> {
+                Ok(Value::String(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> Result<Value, E> {
+                Ok(Value::String(v))
+            }
+
+            fn visit_none<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_unit<E>(self) -> Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+                let mut vec = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+                while let Some(elem) = seq.next_element()? {
+                    vec.push(elem);
+                }
+                Ok(Value::Array(vec))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
+                let mut map = JqMap::new();
+                while let Some((k, v)) = access.next_entry::<String, Value>()? {
+                    map.insert(k, v);
+                }
+                Ok(Value::Object(Box::new(map)))
+            }
+        }
+
+        deserializer.deserialize_any(JqVisitor)
+    }
+}
+
+#[cfg(test)]
+impl From<serde_json::Value> for Value {
+    fn from(v: serde_json::Value) -> Self {
+        match v {
+            serde_json::Value::Null => Self::Null,
+            serde_json::Value::Bool(b) => Self::Bool(b),
+            serde_json::Value::Number(n) => Self::Number(n),
+            serde_json::Value::String(s) => Self::String(s),
+            serde_json::Value::Array(a) => Self::Array(a.into_iter().map(Self::from).collect()),
+            serde_json::Value::Object(m) => {
+                let mut out = JqMap::new();
+                for (k, val) in m {
+                    out.insert(k, Self::from(val));
+                }
+                Self::Object(Box::new(out))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl PartialEq<serde_json::Value> for Value {
+    fn eq(&self, other: &serde_json::Value) -> bool {
+        let converted = Value::from(other.clone());
+        jq_eq(self, &converted)
+    }
+}
+
+thread_local! {
+    static JQ_REGEX_CACHE: RefCell<HashMap<String, Option<grep_regex::RegexMatcher>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn jq_regex_test(pattern: &str, haystack: &str) -> bool {
+    JQ_REGEX_CACHE.with(|cell| {
+        let mut cache = cell.borrow_mut();
+        if !cache.contains_key(pattern) {
+            if cache.len() >= MAX_JQ_REGEX_CACHE {
+                cache.clear();
+            }
+            let compiled = RegexMatcherBuilder::new().build(pattern).ok();
+            cache.insert(pattern.to_string(), compiled);
+        }
+        cache
+            .get(pattern)
+            .and_then(|opt| opt.as_ref())
+            .and_then(|rm| rm.is_match(haystack.as_bytes()).ok())
+            .unwrap_or(false)
+    })
+}
 
 // ============================================================================
 // Built-in: `jq` (pure Rust on serde_json)
@@ -90,6 +385,8 @@ pub(crate) fn run_jq_sync(
     let null_input = parsed.has("null_input");
     let slurp = parsed.has("slurp");
     let exit_status = parsed.has("exit_status");
+    let sort_keys = parsed.has("sort_keys");
+    let _monochrome = parsed.has("monochrome");
     let pos = parsed.into_positionals();
     let expr_str = pos.first().cloned().unwrap_or_else(|| ".".to_string());
     let files = if pos.len() > 1 { pos[1..].to_vec() } else { Vec::new() };
@@ -196,9 +493,12 @@ pub(crate) fn run_jq_sync(
 
     let mut out = String::new();
     let mut last_truthy = false;
-    for v in &results {
+    for v in &mut results {
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return 124;
+        }
+        if sort_keys {
+            v.sort_keys_recursive();
         }
         last_truthy = !matches!(v, Value::Null | Value::Bool(false));
         if raw_out {
@@ -209,9 +509,9 @@ pub(crate) fn run_jq_sync(
             }
         }
         let s = if compact {
-            serde_json::to_string(v).unwrap_or_default()
+            serde_json::to_string(&*v).unwrap_or_default()
         } else {
-            serde_json::to_string_pretty(v).unwrap_or_default()
+            serde_json::to_string_pretty(&*v).unwrap_or_default()
         };
         out.push_str(&s);
         out.push('\n');
@@ -757,11 +1057,11 @@ impl JqParser {
             "empty" => Ok((JqExpr::Empty, 1)),
             "if" => self.parse_if_expr(depth),
             "length" | "keys" | "keys_unsorted" | "values" | "type" | "reverse" | "unique"
-            | "add" | "min" | "max" | "flatten" | "to_entries" | "from_entries"
+            | "add" | "min" | "max" | "to_entries" | "from_entries"
             | "tonumber" | "tostring" | "not" | "sort" | "ascii_downcase" | "ascii_upcase" => {
                 Ok((JqExpr::Builtin(name, None), 1))
             }
-            "first" | "last" | "any" | "all" => {
+            "first" | "last" | "any" | "all" | "flatten" => {
                 if self.eat(&JqTokKind::LParen) {
                     let (arg, arg_h) = self.parse_expr(0, true, depth + 1)?;
                     self.expect(&JqTokKind::RParen, &format!("jq: unmatched '(' in '{name}'"))?;
@@ -1016,15 +1316,64 @@ fn jq_num_eq(x: &Number, y: &Number) -> bool {
     }
 }
 
+fn jq_type_rank(v: &Value) -> u8 {
+    match v {
+        Value::Null => 0,
+        Value::Bool(false) => 1,
+        Value::Bool(true) => 2,
+        Value::Number(_) => 3,
+        Value::String(_) => 4,
+        Value::Array(_) => 5,
+        Value::Object(_) => 6,
+    }
+}
+
 fn jq_val_cmp(a: &Value, b: &Value) -> std::cmp::Ordering {
+    jq_val_cmp_depth(a, b, 0)
+}
+
+fn jq_val_cmp_depth(a: &Value, b: &Value, depth: usize) -> std::cmp::Ordering {
+    let ra = jq_type_rank(a);
+    let rb = jq_type_rank(b);
+    if ra != rb {
+        return ra.cmp(&rb);
+    }
+    if depth > MAX_JQ_DEPTH {
+        return std::cmp::Ordering::Equal;
+    }
     match (a, b) {
+        (Value::Null, Value::Null) | (Value::Bool(_), Value::Bool(_)) => std::cmp::Ordering::Equal,
         (Value::Number(x), Value::Number(y)) => jq_num_cmp(x, y),
         (Value::String(x), Value::String(y)) => x.cmp(y),
-        (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
-        (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-        _ => serde_json::to_string(a)
-            .unwrap_or_default()
-            .cmp(&serde_json::to_string(b).unwrap_or_default()),
+        (Value::Array(ax), Value::Array(ay)) => {
+            for (x, y) in ax.iter().zip(ay.iter()) {
+                let ord = jq_val_cmp_depth(x, y, depth + 1);
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            ax.len().cmp(&ay.len())
+        }
+        (Value::Object(ox), Value::Object(oy)) => {
+            let mut kx: Vec<&str> = ox.keys().map(String::as_str).collect();
+            let mut ky: Vec<&str> = oy.keys().map(String::as_str).collect();
+            kx.sort_unstable();
+            ky.sort_unstable();
+            let kord = kx.cmp(&ky);
+            if kord != std::cmp::Ordering::Equal {
+                return kord;
+            }
+            for k in kx {
+                if let (Some(vx), Some(vy)) = (ox.get(k), oy.get(k)) {
+                    let ord = jq_val_cmp_depth(vx, vy, depth + 1);
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+            }
+            std::cmp::Ordering::Equal
+        }
+        _ => std::cmp::Ordering::Equal,
     }
 }
 
@@ -1086,11 +1435,11 @@ fn jq_eval_binop(op: &str, lv: &Value, rv: &Value) -> Result<Value, String> {
                 Ok(Value::Array(c))
             }
             (Value::Object(a), Value::Object(b)) => {
-                let mut c = a.clone();
-                for (k, v) in b {
+                let mut c = (**a).clone();
+                for (k, v) in b.iter() {
                     c.insert(k.clone(), v.clone());
                 }
-                Ok(Value::Object(c))
+                Ok(Value::Object(Box::new(c)))
             }
             (Value::Null, x) | (x, Value::Null) => Ok(x.clone()),
             _ => Err(format!(
@@ -1388,7 +1737,7 @@ fn eval_jq_depth(
             Ok(vec![Value::Array(eval_jq_depth(sub, input, depth + 1, abort)?)])
         }
         JqExpr::ObjCtor(fields) => {
-            let mut objs: Vec<Map<String, Value>> = vec![Map::new()];
+            let mut objs: Vec<JqMap> = vec![JqMap::new()];
             for (k, v_expr) in fields {
                 let key_strs: Vec<String> = match k {
                     JqKey::Static(s) => vec![s.clone()],
@@ -1422,7 +1771,7 @@ fn eval_jq_depth(
                 }
                 objs = next_objs;
             }
-            Ok(objs.into_iter().map(Value::Object).collect())
+            Ok(objs.into_iter().map(|m| Value::Object(Box::new(m))).collect())
         }
         JqExpr::BinOp(op, l, r) => {
             if op == "//" {
@@ -1553,20 +1902,57 @@ fn eval_jq_depth(
                 }
                 _ => Ok(vec![input.clone()]),
             },
-            "flatten" => match input {
-                Value::Array(a) => {
-                    let mut out = Vec::new();
-                    for item in a {
-                        if let Value::Array(sub) = item {
-                            out.extend(sub.clone());
-                        } else {
-                            out.push(item.clone());
+            "flatten" => {
+                let Value::Array(arr) = input else {
+                    return Err(format!("jq: cannot flatten {}", jq_type_name(input)));
+                };
+                let depths: Vec<Option<usize>> = if let Some(sub) = arg {
+                    let dvals = eval_jq_depth(sub, input, depth + 1, abort)?;
+                    let mut parsed_depths = Vec::with_capacity(dvals.len());
+                    for dv in dvals {
+                        let Value::Number(n) = dv else {
+                            return Err("jq: flatten depth must be a number".into());
+                        };
+                        let raw = n
+                            .as_i64()
+                            .or_else(|| n.as_f64().map(|f| f as i64))
+                            .unwrap_or(-1);
+                        if raw < 0 {
+                            return Err("jq: flatten depth must not be negative".into());
                         }
+                        parsed_depths.push(Some(raw as usize));
                     }
-                    Ok(vec![Value::Array(out)])
+                    parsed_depths
+                } else {
+                    vec![None]
+                };
+                let mut results = Vec::with_capacity(depths.len());
+                for max_d in depths {
+                    let mut out = Vec::new();
+                    let mut stack: Vec<(usize, &Value)> = arr
+                        .iter()
+                        .rev()
+                        .map(|v| (0usize, v))
+                        .collect();
+                    while let Some((cur_d, item)) = stack.pop() {
+                        if abort.load(Ordering::Relaxed) {
+                            return Err("jq: aborted".into());
+                        }
+                        let can_descend = max_d.is_none_or(|limit| cur_d < limit);
+                        if can_descend {
+                            if let Value::Array(sub_arr) = item {
+                                for child in sub_arr.iter().rev() {
+                                    stack.push((cur_d + 1, child));
+                                }
+                                continue;
+                            }
+                        }
+                        out.push(item.clone());
+                    }
+                    results.push(Value::Array(out));
                 }
-                _ => Ok(vec![input.clone()]),
-            },
+                Ok(results)
+            }
             "add" => match input {
                 Value::Array(a) => {
                     let mut acc = Value::Null;
@@ -1598,10 +1984,10 @@ fn eval_jq_depth(
                     let items = m
                         .iter()
                         .map(|(k, v)| {
-                            let mut obj = Map::new();
+                            let mut obj = JqMap::new();
                             obj.insert("key".into(), Value::String(k.clone()));
                             obj.insert("value".into(), v.clone());
-                            Value::Object(obj)
+                            Value::Object(Box::new(obj))
                         })
                         .collect();
                     Ok(vec![Value::Array(items)])
@@ -1610,7 +1996,7 @@ fn eval_jq_depth(
             },
             "from_entries" => match input {
                 Value::Array(a) => {
-                    let mut m = Map::new();
+                    let mut m = JqMap::new();
                     for item in a {
                         if let Value::Object(obj) = item {
                             let k = obj
@@ -1622,7 +2008,7 @@ fn eval_jq_depth(
                             m.insert(k.to_string(), v);
                         }
                     }
-                    Ok(vec![Value::Object(m)])
+                    Ok(vec![Value::Object(Box::new(m))])
                 }
                 _ => Err("jq: from_entries requires array".into()),
             },
@@ -1683,7 +2069,7 @@ fn eval_jq_depth(
                 let Value::Array(arr) = input else {
                     return Err("jq: group_by requires array".into());
                 };
-                let mut groups: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+                let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(arr.len());
                 for item in arr {
                     if abort.load(Ordering::Relaxed) {
                         return Err("jq: aborted".into());
@@ -1692,10 +2078,31 @@ fn eval_jq_depth(
                         .into_iter()
                         .next()
                         .unwrap_or(Value::Null);
-                    let key_s = serde_json::to_string(&k).unwrap_or_default();
-                    groups.entry(key_s).or_default().push(item.clone());
+                    keyed.push((k, item.clone()));
                 }
-                Ok(vec![Value::Array(groups.into_values().map(Value::Array).collect())])
+                // Stable sort preserves original element order within each key group.
+                keyed.sort_by(|a, b| jq_val_cmp(&a.0, &b.0));
+                let mut groups: Vec<Value> = Vec::new();
+                let mut cur_key: Option<Value> = None;
+                let mut cur_group: Vec<Value> = Vec::new();
+                for (k, v) in keyed {
+                    let same = cur_key
+                        .as_ref()
+                        .is_some_and(|pk| jq_val_cmp(pk, &k) == std::cmp::Ordering::Equal);
+                    if same {
+                        cur_group.push(v);
+                    } else {
+                        if !cur_group.is_empty() {
+                            groups.push(Value::Array(std::mem::take(&mut cur_group)));
+                        }
+                        cur_key = Some(k);
+                        cur_group.push(v);
+                    }
+                }
+                if !cur_group.is_empty() {
+                    groups.push(Value::Array(cur_group));
+                }
+                Ok(vec![Value::Array(groups)])
             }
             "has" => {
                 let Some(sub) = arg else {
@@ -1732,11 +2139,7 @@ fn eval_jq_depth(
                     let ok = match name.as_str() {
                         "startswith" => hay.starts_with(nd),
                         "endswith" => hay.ends_with(nd),
-                        "test" => RegexMatcherBuilder::new()
-                            .build(nd)
-                            .ok()
-                            .and_then(|rm| rm.is_match(hay.as_bytes()).ok())
-                            .unwrap_or(false),
+                        "test" => jq_regex_test(nd, hay),
                         _ => false,
                     };
                     out.push(Value::Bool(ok));
@@ -1915,7 +2318,332 @@ fn strip_rust_visibility(s: &str) -> &str {
     s
 }
 
+fn has_outline_rules(ext: &str) -> bool {
+    matches!(
+        ext,
+        "rs" | "py"
+            | "pyi"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "luau"
+            | "lua"
+            | "go"
+            | "c"
+            | "cpp"
+            | "cc"
+            | "h"
+            | "hpp"
+            | "cs"
+            | "java"
+            | "kt"
+            | "kts"
+            | "md"
+            | "markdown"
+    )
+}
+
+fn is_markdown_ext(ext: &str) -> bool {
+    matches!(ext, "md" | "markdown")
+}
+
+fn strip_leading_keywords<'a>(mut s: &'a str, keywords: &[&str]) -> &'a str {
+    loop {
+        let mut stripped = false;
+        for kw in keywords {
+            if let Some(after) = s.strip_prefix(kw) {
+                if after.starts_with(char::is_whitespace) {
+                    s = after.trim_start();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            return s;
+        }
+    }
+}
+
+/// Consumes one balanced delimiter group (`[...]`, `(...)`, `<...>`) while respecting
+/// C-family string literals (including C# verbatim `@"` / raw `"""`), char literals, and comments.
+fn cfamily_group_tail(s: &str, open: u8, close: u8) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut depth = 1;
+    let mut i = 1;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        i += 1;
+        match byte {
+            b if b == open => depth += 1,
+            b if b == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[i..]);
+                }
+            }
+            b'/' if bytes.get(i) == Some(&b'/') => return None,
+            b'/' if bytes.get(i) == Some(&b'*') => {
+                i += 1;
+                i += s[i..].find("*/")? + 2;
+            }
+            b'"' | b'\'' => {
+                let verbatim = byte == b'"'
+                    && bytes[..i - 1]
+                        .iter()
+                        .rev()
+                        .take_while(|&&b| b == b'$' || b == b'@')
+                        .any(|&b| b == b'@');
+                if !verbatim && byte == b'"' && bytes[i..].starts_with(b"\"\"") {
+                    let start = i - 1;
+                    i += bytes[i..].iter().take_while(|&&b| b == b'"').count();
+                    let delimiter = &s[start..i];
+                    i += s[i..].find(delimiter)? + delimiter.len();
+                    continue;
+                }
+                while let Some(&next) = bytes.get(i) {
+                    i += 1;
+                    if next == byte {
+                        if !verbatim || bytes.get(i) != Some(&byte) {
+                            break;
+                        }
+                        i += 1;
+                    } else if !verbatim && next == b'\\' {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn cfamily_ident_tail(s: &str) -> Option<&str> {
+    static IDENT: std::sync::OnceLock<grep_regex::RegexMatcher> = std::sync::OnceLock::new();
+    let ident = IDENT.get_or_init(|| {
+        RegexMatcherBuilder::new()
+            .build(r"^@?[_\p{L}\p{Nl}][\w\p{Cf}]*")
+            .unwrap()
+    });
+    let end = ident.find(s.as_bytes()).ok()??.end();
+    Some(&s[end..])
+}
+
+fn strip_at_annotations(mut s: &str) -> &str {
+    while let Some(after_at) = s.strip_prefix('@') {
+        // Do not strip Java `@interface` declaration keyword.
+        if after_at
+            .strip_prefix("interface")
+            .is_some_and(|t| t.starts_with(char::is_whitespace))
+        {
+            break;
+        }
+        let Some(mut tail) = cfamily_ident_tail(after_at) else {
+            break;
+        };
+        while let Some(after_dot) = tail.strip_prefix('.') {
+            let Some(next_tail) = cfamily_ident_tail(after_dot) else {
+                break;
+            };
+            tail = next_tail;
+        }
+        let tail_trim = tail.trim_start();
+        if tail_trim.starts_with('(') {
+            let Some(after_paren) = cfamily_group_tail(tail_trim, b'(', b')') else {
+                break;
+            };
+            s = after_paren.trim_start();
+        } else {
+            s = tail_trim;
+        }
+    }
+    s
+}
+
+fn cs_delegate_parameter_list(s: &str) -> Option<&str> {
+    let mut rest = strip_leading_keywords(s, &["ref", "readonly"]);
+    rest = if rest.starts_with('(') {
+        cfamily_group_tail(rest, b'(', b')')
+    } else {
+        cfamily_ident_tail(rest)
+    }?;
+    loop {
+        rest = rest.trim_start();
+        rest = match rest.as_bytes().first() {
+            Some(b'<') => cfamily_group_tail(rest, b'<', b'>'),
+            Some(b'[') => cfamily_group_tail(rest, b'[', b']'),
+            Some(b'?' | b'*') => Some(&rest[1..]),
+            Some(b'.') => cfamily_ident_tail(rest[1..].trim_start()),
+            Some(b':') => cfamily_ident_tail(rest.strip_prefix("::")?.trim_start()),
+            _ => break,
+        }?;
+    }
+    let after_name = cfamily_ident_tail(rest)?.trim_start();
+    if after_name.starts_with('<') {
+        cfamily_group_tail(after_name, b'<', b'>').map(str::trim_start)
+    } else {
+        Some(after_name)
+    }
+}
+
+fn is_cs_declaration(line: &str, known_csharp: bool) -> bool {
+    const CS_MODS: &[&str] = &[
+        "public", "internal", "protected", "private", "static", "sealed", "abstract", "partial",
+        "readonly", "unsafe", "file", "new", "ref",
+    ];
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("/*") {
+        return false;
+    }
+    if line.len() - trimmed.len() > 8 {
+        return false;
+    }
+    let mut declaration = trimmed;
+    while declaration.starts_with('[') {
+        let Some(tail) = cfamily_group_tail(declaration, b'[', b']') else {
+            return false;
+        };
+        declaration = tail.trim_start();
+    }
+    let body = strip_leading_keywords(declaration, CS_MODS);
+    let Some((keyword, rest)) = body.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let mut name = rest;
+    match keyword {
+        "namespace" if body == declaration => {}
+        "class" | "struct" | "enum" | "interface" => {}
+        "delegate" => {
+            return cs_delegate_parameter_list(rest).is_some_and(|params| {
+                params.starts_with('(') || (params.is_empty() && (known_csharp || trimmed != body))
+            });
+        }
+        "record" => {
+            let (kind, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            if matches!(kind, "class" | "struct") {
+                name = tail.trim_start();
+            }
+        }
+        _ => return false,
+    }
+    let Some(tail) = cfamily_ident_tail(name) else {
+        return false;
+    };
+    let tail = tail.trim_start();
+    if tail.is_empty() {
+        return known_csharp || keyword != "record" || trimmed != body || name != rest;
+    }
+    tail.starts_with(['{', ';', '(', '<', ':'])
+        || tail.starts_with("//")
+        || tail.starts_with("/*")
+        || (keyword == "namespace" && tail.starts_with('.'))
+        || tail
+            .strip_prefix("where")
+            .is_some_and(|s| s.starts_with(char::is_whitespace))
+}
+
+fn is_java_declaration(line: &str) -> bool {
+    const JAVA_MODS: &[&str] = &[
+        "public", "protected", "private", "static", "final", "abstract", "sealed", "non-sealed",
+        "strictfp", "synchronized", "native", "default",
+    ];
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        return false;
+    }
+    if line.len() - trimmed.len() > 8 {
+        return false;
+    }
+    let decl = strip_at_annotations(trimmed);
+    let body = strip_leading_keywords(decl, JAVA_MODS);
+    let Some((keyword, rest)) = body.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    match keyword {
+        "package" if body == decl => cfamily_ident_tail(rest).is_some(),
+        "class" | "interface" | "enum" | "record" | "@interface" => {
+            let Some(tail) = cfamily_ident_tail(rest) else {
+                return false;
+            };
+            let tail = tail.trim_start();
+            tail.is_empty()
+                || tail.starts_with(['{', '(', '<'])
+                || tail.starts_with("//")
+                || tail.starts_with("/*")
+                || tail.starts_with("extends ")
+                || tail.starts_with("implements ")
+                || tail.starts_with("permits ")
+        }
+        _ => false,
+    }
+}
+
+fn is_kotlin_declaration(line: &str) -> bool {
+    const KT_MODS: &[&str] = &[
+        "public", "private", "protected", "internal", "open", "final", "abstract", "sealed",
+        "data", "enum", "inner", "value", "annotation", "expect", "actual", "external", "inline",
+        "suspend", "override", "operator", "infix", "tailrec", "companion",
+    ];
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("/*") || trimmed.starts_with('*') {
+        return false;
+    }
+    if line.len() - trimmed.len() > 8 {
+        return false;
+    }
+    let decl = strip_at_annotations(trimmed);
+    let body = strip_leading_keywords(decl, KT_MODS);
+    let Some((keyword, rest)) = body.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    match keyword {
+        "package" if body == decl => cfamily_ident_tail(rest).is_some(),
+        "class" | "interface" | "object" | "fun" | "typealias" => {
+            // Kotlin generic functions may start with `<T> funName(...)`.
+            let after_gen = if keyword == "fun" && rest.starts_with('<') {
+                cfamily_group_tail(rest, b'<', b'>').map(str::trim_start)
+            } else {
+                Some(rest)
+            };
+            after_gen.and_then(cfamily_ident_tail).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn is_markdown_heading(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if line.len() - trimmed.len() > 3 || !trimmed.starts_with('#') {
+        return false;
+    }
+    let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+    if !(1..=6).contains(&hashes) {
+        return false;
+    }
+    let rest = &trimmed[hashes..];
+    rest.starts_with([' ', '\t']) && !rest.trim().is_empty()
+}
+
 pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
+    if is_markdown_ext(ext) {
+        return is_markdown_heading(line);
+    }
+    if ext == "cs" {
+        return is_cs_declaration(line, true);
+    }
+    if ext == "java" {
+        return is_java_declaration(line);
+    }
+    if matches!(ext, "kt" | "kts") {
+        return is_kotlin_declaration(line);
+    }
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
         return false;
@@ -1996,11 +2724,13 @@ pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
 }
 
 pub(crate) fn looks_like_code_symbol(line: &str) -> bool {
+    // Keep Markdown `#` headings strictly out of `looks_like_code_symbol` (used by `digest.rs`).
     is_outline_line("rs", line)
         || is_outline_line("py", line)
         || is_outline_line("ts", line)
         || is_outline_line("go", line)
         || is_outline_line("luau", line)
+        || is_cs_declaration(line, false)
 }
 
 const OUTLINE_SPECS: &[FlagSpec] = &[
@@ -2060,7 +2790,7 @@ pub(crate) fn run_outline_sync(
             Err(msg) => return (1, String::new(), format!("{msg}\n")),
         };
         if full.is_file() {
-            files.push((full, false));
+            files.push((full, false, true));
         } else if full.is_dir() {
             let walk_root = canonicalize_clean(&full).unwrap_or_else(|_| full.clone());
             let roots = [walk_root];
@@ -2083,7 +2813,7 @@ pub(crate) fn run_outline_sync(
             }
             skipped_ignored += outcome.skipped_ignored;
             for f in outcome.files {
-                files.push((f.abs_path, f.watched));
+                files.push((f.abs_path, f.watched, false));
             }
         } else {
             return (1, String::new(), format!("outline: {t}: not found\n"));
@@ -2094,17 +2824,44 @@ pub(crate) fn run_outline_sync(
     }
     files.sort();
 
+    // In directory walks containing source code, skip Markdown files so `CHANGELOG.md` /
+    // `README.md` headings do not crowd out code declarations under `--max-lines`; still
+    // outline Markdown when passed explicitly (`outline README.md`) or in docs-only dirs.
+    let walk_has_code_files = files.iter().any(|(f, _, explicit)| {
+        if *explicit {
+            return false;
+        }
+        let ext = f
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        has_outline_rules(&ext) && !is_markdown_ext(&ext)
+    });
+
     let mut out = String::new();
+    let mut err = String::new();
     let mut emitted = 0usize;
     let mut truncated = false;
+    let mut walk_outline_hit = false;
+    let mut explicit_unsupported: Vec<String> = Vec::new();
+    let mut walk_unsupported_exts: BTreeSet<String> = BTreeSet::new();
     let cache = workspace_cache::global();
-    'files: for (file, watched) in files {
+    for (file, watched, explicit) in files {
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return (124, out, String::new());
         }
-        if max_lines > 0 && emitted >= max_lines {
-            truncated = true;
-            break;
+        let ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !explicit && walk_has_code_files && is_markdown_ext(&ext) {
+            continue;
+        }
+        let supported = has_outline_rules(&ext);
+        if truncated && ((explicit && supported) || (!explicit && walk_outline_hit)) {
+            continue;
         }
         let bytes = if let Some(b) = watched.then(|| cache.get_cached_bytes(&file)).flatten() {
             if b.len() as u64 > MAX_OUTLINE_FILE_BYTES {
@@ -2124,11 +2881,6 @@ pub(crate) fn run_outline_sync(
             };
             b
         };
-        let ext = file
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
         if memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
             continue;
         }
@@ -2136,11 +2888,40 @@ pub(crate) fn run_outline_sync(
         ctx.record_lossy_replacements(decoded.invalid_sequences);
         let text = decoded.text.strip_prefix('\u{feff}').unwrap_or(&decoded.text);
         let disp = format_path_display(cwd, &file);
+        let mut file_matched_outline = false;
+        let is_md = is_markdown_ext(&ext);
+        let mut md_fence: Option<(u8, usize)> = None;
         for (idx, line) in text.lines().enumerate() {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return (124, out, String::new());
             }
+            if is_md {
+                let t = line.trim_start();
+                if let Some((fc, flen)) = md_fence {
+                    let run = t.bytes().take_while(|&b| b == fc).count();
+                    if run >= flen && t[run..].trim().is_empty() {
+                        md_fence = None;
+                    }
+                    continue;
+                }
+                if let Some(&first) = t.as_bytes().first() {
+                    if matches!(first, b'`' | b'~') {
+                        let run = t.bytes().take_while(|&b| b == first).count();
+                        if run >= 3 {
+                            md_fence = Some((first, run));
+                            continue;
+                        }
+                    }
+                }
+            }
             if is_outline_line(&ext, line) {
+                file_matched_outline = true;
+                if !explicit {
+                    walk_outline_hit = true;
+                }
+                if truncated {
+                    break;
+                }
                 let sig = line.trim_end().trim_end_matches('{').trim_end();
                 if matcher
                     .as_ref()
@@ -2152,15 +2933,45 @@ pub(crate) fn run_outline_sync(
                 emitted += 1;
                 if max_lines > 0 && emitted >= max_lines {
                     truncated = true;
-                    break 'files;
+                    break;
                 }
+            }
+        }
+        if !file_matched_outline && !supported {
+            if explicit {
+                let label = if ext.is_empty() {
+                    format!("'{disp}'")
+                } else {
+                    format!(".{ext}")
+                };
+                if !explicit_unsupported.contains(&label) {
+                    explicit_unsupported.push(label);
+                }
+            } else if !ext.is_empty() {
+                walk_unsupported_exts.insert(format!(".{ext}"));
             }
         }
     }
     if truncated {
         let _ = writeln!(out, "... [truncated at {max_lines} outline lines — pass --max-lines 0 for all]");
     }
-    (0, out, String::new())
+    for label in &explicit_unsupported {
+        let _ = writeln!(err, "outline: no outline rules for {label}");
+        walk_unsupported_exts.remove(label);
+    }
+    if !walk_outline_hit && !walk_unsupported_exts.is_empty() {
+        let total = walk_unsupported_exts.len();
+        let mut shown: Vec<&str> = walk_unsupported_exts
+            .iter()
+            .take(8)
+            .map(String::as_str)
+            .collect();
+        if total > 8 {
+            shown.push("...");
+        }
+        let _ = writeln!(err, "outline: no outline rules for {}", shown.join(", "));
+    }
+    (0, out, err)
 }
 
 // ============================================================================
@@ -2328,7 +3139,7 @@ mod tests {
 
     #[test]
     fn jq_precedence_unary_recursion_and_values() {
-        let doc = serde_json::json!({"a": 5, "arr": [1, null, "x"]});
+        let doc: Value = serde_json::json!({"a": 5, "arr": [1, null, "x"]}).into();
 
         let no_abort = AtomicBool::new(false);
         let mul_mod = parse_jq_expr("10 * 2 % 6").unwrap();
@@ -2398,7 +3209,7 @@ mod tests {
 
         // jq i64::MIN % -1 must not panic
         let mod_expr = parse_jq_expr("-9223372036854775808 % -1").unwrap();
-        assert_eq!(eval_jq(&mod_expr, &serde_json::Value::Null, &AtomicBool::new(false)).unwrap(), vec![serde_json::json!(0)]);
+        assert_eq!(eval_jq(&mod_expr, &Value::Null, &AtomicBool::new(false)).unwrap(), vec![serde_json::json!(0)]);
 
         // outline includes Rust pub(crate), pub(super), unsafe fn, const fn, but still excludes pub use
         assert!(is_outline_line("rs", "pub(crate) fn helper() {}"));
@@ -2483,7 +3294,7 @@ mod tests {
         assert!(!out.contains('\u{FEFF}'));
 
         let expr = parse_jq_expr(".[]").unwrap();
-        let doc = serde_json::json!([1, 2, 3]);
+        let doc: Value = serde_json::json!([1, 2, 3]).into();
         let aborted = AtomicBool::new(true);
         assert!(eval_jq(&expr, &doc, &aborted).is_err());
 
@@ -2512,8 +3323,9 @@ mod tests {
 
         // 3. Array subtraction `. - [2]`
         let arr_sub = parse_jq_expr(". - [2]").unwrap();
+        let arr_in: Value = serde_json::json!([1, 2, 3, 2]).into();
         assert_eq!(
-            eval_jq(&arr_sub, &serde_json::json!([1, 2, 3, 2]), &no_abort).unwrap(),
+            eval_jq(&arr_sub, &arr_in, &no_abort).unwrap(),
             vec![serde_json::json!([1, 3])]
         );
 
@@ -2679,13 +3491,14 @@ mod tests {
         let no_abort = AtomicBool::new(false);
 
         // 1. jq alternative operator `//` semantics, precedence, and short-circuiting
-        let doc = serde_json::json!({
+        let doc: Value = serde_json::json!({
             "hooks": null,
             "flag": false,
             "zero": 0,
             "empty_str": "",
             "nested": {"b": "val"}
-        });
+        })
+        .into();
         for (expr, expected) in [
             (r#".hooks // "none""#, vec![serde_json::json!("none")]),
             (r#".flag // "none""#, vec![serde_json::json!("none")]),
@@ -2802,5 +3615,150 @@ mod tests {
             );
         }
         drop(deep);
+    }
+
+    #[tokio::test]
+    async fn wave2_jq_order_group_flatten_and_outline_cs_java_kt_md_hints() {
+        let dir = std::env::temp_dir().join(format!("fastsh_wave2_code_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cwd_s = dir.to_string_lossy().to_string();
+
+        // 1. jq key insertion order, keys vs keys_unsorted, -S recursive sort, and >16-key map
+        let r_ord = crate::shell::run_command(
+            r#"printf '{"z":1,"a":2,"m":3}' | jq -c '.'"#,
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_ord.exit_code, 0, "stderr={}", r_ord.stderr);
+        assert_eq!(r_ord.stdout.trim(), r#"{"z":1,"a":2,"m":3}"#);
+
+        let r_unsorted = crate::shell::run_command(
+            r#"printf '{"z":1,"a":2,"m":3}' | jq -c 'keys_unsorted'"#,
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_unsorted.stdout.trim(), r#"["z","a","m"]"#);
+
+        let r_sort = crate::shell::run_command(
+            r#"printf '{"z":{"b":1,"a":2},"a":3}' | jq -S -c '.'"#,
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_sort.stdout.trim(), r#"{"a":3,"z":{"a":2,"b":1}}"#);
+
+        // Large (>16 key) object exercises lazy HashMap index while keeping insertion order
+        let pairs: Vec<String> = (0..25).rev().map(|i| format!(r#""k{i:02}":{i}"#)).collect();
+        let big_json = format!("{{{}}}", pairs.join(","));
+        fs::write(dir.join("big.json"), &big_json).unwrap();
+        let r_big = crate::shell::run_command(
+            "jq -c 'keys_unsorted[0], .k00, .k24' big.json",
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_big.exit_code, 0, "stderr={}", r_big.stderr);
+        assert_eq!(r_big.stdout.replace("\r\n", "\n"), "\"k24\"\n0\n24\n");
+
+        // 2. jq structural group_by (1 vs "1", stable order, object key order equivalence)
+        let r_grp = crate::shell::run_command(
+            r#"printf '[{"k":"1","v":1},{"k":1,"v":2},{"k":"1","v":3}]' | jq -c 'group_by(.k)'"#,
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_grp.exit_code, 0, "stderr={}", r_grp.stderr);
+        assert_eq!(
+            r_grp.stdout.trim(),
+            r#"[[{"k":1,"v":2}],[{"k":"1","v":1},{"k":"1","v":3}]]"#
+        );
+
+        // 3. jq recursive flatten and flatten(depth) + negative depth error
+        let r_flat = crate::shell::run_command(
+            r#"printf '[1,[2,[3,[4]]]]' | jq -c 'flatten, flatten(1), flatten(2)'"#,
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_flat.exit_code, 0, "stderr={}", r_flat.stderr);
+        assert_eq!(
+            r_flat.stdout.replace("\r\n", "\n"),
+            "[1,2,3,4]\n[1,2,[3,[4]]]\n[1,2,3,[4]]\n"
+        );
+
+        let r_flat_neg = crate::shell::run_command(
+            r#"printf '[1,[2]]' | jq -c 'flatten(-1)'"#,
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_flat_neg.exit_code, 0);
+
+        // 4. outline C#, Java, Kotlin, Markdown (explicit + fence skip), and unsupported-ext hint
+        fs::write(
+            dir.join("Sample.cs"),
+            "namespace App.Core;\n[Serializable] public sealed class Engine {\n    public record struct Point(int X, int Y);\n    public delegate Task<int> Handler(string s);\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("App.java"),
+            "package com.example;\n@SuppressWarnings(\"all\") public record User(String name) {}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("Main.kt"),
+            "package demo\ndata class Item(val id: Int)\nsuspend fun <T> load(x: T) {}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("GUIDE.md"),
+            "# Title\n```sh\n# not a heading\n```\n## Section Two\n",
+        )
+        .unwrap();
+        fs::write(dir.join("notes.xyz"), "plain text only\n").unwrap();
+
+        let r_cs = crate::shell::run_command("outline Sample.cs", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cs.exit_code, 0);
+        assert!(r_cs.stdout.contains("namespace App.Core;"), "out={}", r_cs.stdout);
+        assert!(r_cs.stdout.contains("class Engine"), "out={}", r_cs.stdout);
+        assert!(r_cs.stdout.contains("record struct Point"), "out={}", r_cs.stdout);
+        assert!(r_cs.stdout.contains("delegate Task<int> Handler"), "out={}", r_cs.stdout);
+
+        let r_jv = crate::shell::run_command("outline App.java Main.kt GUIDE.md", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_jv.exit_code, 0);
+        assert!(r_jv.stdout.contains("record User"), "out={}", r_jv.stdout);
+        assert!(r_jv.stdout.contains("data class Item"), "out={}", r_jv.stdout);
+        assert!(r_jv.stdout.contains("suspend fun <T> load"), "out={}", r_jv.stdout);
+        assert!(r_jv.stdout.contains("# Title"), "out={}", r_jv.stdout);
+        assert!(r_jv.stdout.contains("## Section Two"), "out={}", r_jv.stdout);
+        assert!(!r_jv.stdout.contains("# not a heading"), "fenced comment leaked: {}", r_jv.stdout);
+        assert!(!looks_like_code_symbol("# Title"), "Markdown heading must not pollute looks_like_code_symbol");
+
+        let r_unsup = crate::shell::run_command("outline notes.xyz", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_unsup.exit_code, 0);
+        assert!(r_unsup.stdout.is_empty());
+        assert!(
+            r_unsup.stderr.contains("outline: no outline rules for .xyz"),
+            "stderr={}",
+            r_unsup.stderr
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

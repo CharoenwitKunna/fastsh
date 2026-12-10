@@ -55,6 +55,7 @@ enum CmdRole {
     Sed { need_script: bool, next_arg: SedNextArg, end_of_opts: bool, after_bare_i: bool },
     Awk { need_prog: bool, next_arg: AwkNextArg, end_of_opts: bool },
     Grep { need_pat: bool, next_arg: GrepNextArg, end_of_opts: bool },
+    LiteralArgs,
     Other,
 }
 
@@ -175,6 +176,7 @@ fn should_suppress_msys_path(state: &LexState, word_preview: Option<&str>) -> bo
                 need_pat && (end_of_opts || !is_opt)
             }
         }
+        CmdRole::LiteralArgs => true,
         _ => false,
     }
 }
@@ -225,6 +227,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     next_arg: GrepNextArg::None,
                     end_of_opts: false,
                 },
+                "echo" | "printf" | "jq" => CmdRole::LiteralArgs,
                 _ => CmdRole::Other,
             };
         }
@@ -410,7 +413,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
             }
             *need_pat = false;
         }
-        CmdRole::Other => {}
+        CmdRole::LiteralArgs | CmdRole::Other => {}
     }
 }
 
@@ -590,6 +593,15 @@ pub fn preprocess_command(cmd: &str) -> String {
             }
         }
 
+        // Handle parameter expansion `${ ... }` verbatim without MSYS path rewriting inside
+        if bytes[i..].starts_with(b"${") {
+            if let Some(end) = find_param_close(cmd, i, false) {
+                out.push_str(&cmd[i..end]);
+                i = end;
+                continue;
+            }
+        }
+
         // Handle command substitution `$( ... )` by tracking nested state
         if bytes[i..].starts_with(b"$(") {
             out.push_str("$(");
@@ -631,6 +643,13 @@ pub fn preprocess_command(cmd: &str) -> String {
                 }
                 if bytes[i..].starts_with(b"$((") {
                     if let Some(end) = find_arith_close(cmd, i) {
+                        out.push_str(&cmd[i..end]);
+                        i = end;
+                        continue;
+                    }
+                }
+                if bytes[i..].starts_with(b"${") {
+                    if let Some(end) = find_param_close(cmd, i, true) {
                         out.push_str(&cmd[i..end]);
                         i = end;
                         continue;
@@ -681,6 +700,7 @@ pub fn preprocess_command(cmd: &str) -> String {
                         && i + 2 < bytes.len()
                         && bytes[i + 1].is_ascii_alphabetic()
                         && bytes[i + 2] == b'/'
+                        && (!is_option_value_equals(bytes, i) || msys_drive_exists(bytes[i + 1]))
                     {
                         let drive = (bytes[i + 1] as char).to_ascii_uppercase();
                         out.push(drive);
@@ -801,7 +821,10 @@ enum ShellScanScope {
     DoubleQuote,
     Arith,
     Param,
-    Brace,
+    /// Command-position `{ cmd; }` group — closed only by `}`, never popped on spaces.
+    BraceGroup,
+    /// Word-embedded `{a,b}` brace — popped at word boundary (whitespace / operator).
+    BraceWord,
 }
 
 impl ShellScanScope {
@@ -812,7 +835,8 @@ impl ShellScanScope {
                 | ShellScanScope::CmdSubst
                 | ShellScanScope::Arith
                 | ShellScanScope::Param
-                | ShellScanScope::Brace
+                | ShellScanScope::BraceGroup
+                | ShellScanScope::BraceWord
         )
     }
 }
@@ -823,6 +847,7 @@ struct ShellScanFrame {
     pipe_chain: usize,
     arith_parens: usize,
     in_word: bool,
+    at_cmd_start: bool,
 }
 
 impl ShellScanFrame {
@@ -833,8 +858,128 @@ impl ShellScanFrame {
             pipe_chain: 0,
             arith_parens: 0,
             in_word: false,
+            at_cmd_start: matches!(
+                kind,
+                ShellScanScope::Top
+                    | ShellScanScope::Subshell
+                    | ShellScanScope::CmdSubst
+                    | ShellScanScope::BraceGroup
+            ),
         }
     }
+}
+
+/// Scans an unquoted heredoc body for shell expansions (`$((`, `$(`, `${`, backticks)
+/// so deeply nested expansions inside unquoted heredocs still honor depth limits, while
+/// literal pipes/booleans/braces inside the heredoc text do not cause false positives.
+fn validate_unquoted_heredoc_body(
+    body: &str,
+    base_nest: usize,
+    base_bool: usize,
+    base_pipe: usize,
+) -> Result<(), String> {
+    let bytes = body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next_len = body[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i += 1 + next_len;
+            continue;
+        }
+        if bytes[i..].starts_with(b"$((") {
+            if let Some(end) = find_arith_close(body, i) {
+                validate_shell_complexity_inner(
+                    &body[i + 3..end.saturating_sub(2)],
+                    base_nest + 1,
+                    base_bool,
+                    base_pipe,
+                )?;
+                i = end;
+            } else {
+                validate_shell_complexity_inner("", base_nest + 1, base_bool, base_pipe)?;
+                i += 3;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"$(") {
+            if let Some(end) = find_cmd_subst_close(body, i + 1) {
+                validate_shell_complexity_inner(
+                    &body[i + 2..end - 1],
+                    base_nest + 1,
+                    base_bool,
+                    base_pipe,
+                )?;
+                i = end;
+            } else {
+                validate_shell_complexity_inner("", base_nest + 1, base_bool, base_pipe)?;
+                i += 2;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"${") {
+            if let Some(end) = find_param_close(body, i, true) {
+                validate_unquoted_heredoc_body(
+                    &body[i + 2..end - 1],
+                    base_nest + 1,
+                    base_bool,
+                    base_pipe,
+                )?;
+                i = end;
+            } else {
+                validate_shell_complexity_inner("", base_nest + 1, base_bool, base_pipe)?;
+                i += 2;
+            }
+            continue;
+        }
+        if b == b'`' {
+            let start = i + 1;
+            let mut j = start;
+            let mut was_escape = false;
+            let mut closed = None;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if c == b'`' && !was_escape {
+                    closed = Some(j);
+                    break;
+                }
+                was_escape = !was_escape && c == b'\\';
+                j += 1;
+            }
+            if let Some(end) = closed {
+                let inner = unescape_backtick_body(&body[start..end], false);
+                validate_shell_complexity_inner(&inner, base_nest + 1, base_bool, base_pipe)?;
+                i = end + 1;
+            } else {
+                validate_shell_complexity_inner("", base_nest + 1, base_bool, base_pipe)?;
+                i = bytes.len();
+            }
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+pub(super) fn unescape_backtick_body(raw: &str, in_dq: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some(n @ ('`' | '$' | '\\')) => out.push(n),
+                Some('"') if in_dq => out.push('"'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Linear, quote-aware pre-parse guard that rejects deeply nested subshells /
@@ -873,6 +1018,8 @@ fn validate_shell_complexity_inner(
 
     let bytes = cmd.as_bytes();
     let mut stack = vec![ShellScanFrame::new(ShellScanScope::Top)];
+    let mut pending_heredocs: std::collections::VecDeque<(Vec<u8>, bool, bool)> =
+        std::collections::VecDeque::new();
     let mut nest_depth = base_nest;
     let mut total_bool = base_bool;
     let mut total_pipe = base_pipe;
@@ -970,11 +1117,11 @@ fn validate_shell_complexity_inner(
                     closed = Some(j);
                     break;
                 }
-                was_escape = c == b'\\';
+                was_escape = !was_escape && c == b'\\';
                 j += 1;
             }
             if let Some(end) = closed {
-                let inner = cmd[start..end].replace("\\`", "`");
+                let inner = unescape_backtick_body(&cmd[start..end], scope == ShellScanScope::DoubleQuote);
                 validate_shell_complexity_inner(&inner, nest_depth + 1, total_bool, total_pipe)?;
                 i = end + 1;
             } else {
@@ -1036,10 +1183,22 @@ fn validate_shell_complexity_inner(
             ShellScanScope::Top
             | ShellScanScope::Subshell
             | ShellScanScope::CmdSubst
-            | ShellScanScope::Brace => {
+            | ShellScanScope::BraceGroup
+            | ShellScanScope::BraceWord => {
                 match b {
                     b' ' | b'\t' | b'\r' => {
+                        // Word-embedded `{` cannot span whitespace; command-group `{ ...; }` stays open.
+                        while stack.last().is_some_and(|f| f.kind == ShellScanScope::BraceWord) {
+                            if let Some(popped) = stack.pop() {
+                                nest_depth = nest_depth.saturating_sub(1);
+                                total_bool = total_bool.saturating_sub(popped.bool_chain);
+                                total_pipe = total_pipe.saturating_sub(popped.pipe_chain);
+                            }
+                        }
                         if let Some(f) = stack.last_mut() {
+                            if f.in_word {
+                                f.at_cmd_start = false;
+                            }
                             f.in_word = false;
                         }
                         i += 1;
@@ -1050,16 +1209,68 @@ fn validate_shell_complexity_inner(
                         }
                     }
                     b';' | b'\n' => {
+                        while stack.last().is_some_and(|f| f.kind == ShellScanScope::BraceWord) {
+                            if let Some(popped) = stack.pop() {
+                                nest_depth = nest_depth.saturating_sub(1);
+                                total_bool = total_bool.saturating_sub(popped.bool_chain);
+                                total_pipe = total_pipe.saturating_sub(popped.pipe_chain);
+                            }
+                        }
                         if let Some(f) = stack.last_mut() {
                             total_bool = total_bool.saturating_sub(f.bool_chain);
                             total_pipe = total_pipe.saturating_sub(f.pipe_chain);
                             f.bool_chain = 0;
                             f.pipe_chain = 0;
                             f.in_word = false;
+                            f.at_cmd_start = true;
                         }
                         i += 1;
+                        if b == b'\n' && !pending_heredocs.is_empty() {
+                            while let Some((delim, strip_tabs, is_quoted)) = pending_heredocs.pop_front() {
+                                let body_start = i;
+                                let mut body_end = i;
+                                while i < bytes.len() {
+                                    let line_start = i;
+                                    while i < bytes.len() && bytes[i] != b'\n' {
+                                        i += 1;
+                                    }
+                                    let mut line = &bytes[line_start..i];
+                                    if line.ends_with(b"\r") {
+                                        line = &line[..line.len() - 1];
+                                    }
+                                    if strip_tabs {
+                                        while line.starts_with(b"\t") {
+                                            line = &line[1..];
+                                        }
+                                    }
+                                    if i < bytes.len() && bytes[i] == b'\n' {
+                                        i += 1;
+                                    }
+                                    if line == delim.as_slice() {
+                                        body_end = line_start;
+                                        break;
+                                    }
+                                    body_end = i;
+                                }
+                                if !is_quoted && body_end > body_start {
+                                    validate_unquoted_heredoc_body(
+                                        &cmd[body_start..body_end],
+                                        nest_depth,
+                                        total_bool,
+                                        total_pipe,
+                                    )?;
+                                }
+                            }
+                        }
                     }
                     b'&' => {
+                        while stack.last().is_some_and(|f| f.kind == ShellScanScope::BraceWord) {
+                            if let Some(popped) = stack.pop() {
+                                nest_depth = nest_depth.saturating_sub(1);
+                                total_bool = total_bool.saturating_sub(popped.bool_chain);
+                                total_pipe = total_pipe.saturating_sub(popped.pipe_chain);
+                            }
+                        }
                         if bytes.get(i + 1) == Some(&b'&') {
                             if let Some(f) = stack.last_mut() {
                                 f.bool_chain += 1;
@@ -1067,6 +1278,7 @@ fn validate_shell_complexity_inner(
                                 total_pipe = total_pipe.saturating_sub(f.pipe_chain);
                                 f.pipe_chain = 0;
                                 f.in_word = false;
+                                f.at_cmd_start = true;
                             }
                             check_limits(nest_depth, total_bool, total_pipe)?;
                             i += 2;
@@ -1083,11 +1295,19 @@ fn validate_shell_complexity_inner(
                                 f.bool_chain = 0;
                                 f.pipe_chain = 0;
                                 f.in_word = false;
+                                f.at_cmd_start = true;
                             }
                             i += 1;
                         }
                     }
                     b'|' => {
+                        while stack.last().is_some_and(|f| f.kind == ShellScanScope::BraceWord) {
+                            if let Some(popped) = stack.pop() {
+                                nest_depth = nest_depth.saturating_sub(1);
+                                total_bool = total_bool.saturating_sub(popped.bool_chain);
+                                total_pipe = total_pipe.saturating_sub(popped.pipe_chain);
+                            }
+                        }
                         if bytes.get(i + 1) == Some(&b'|') {
                             if let Some(f) = stack.last_mut() {
                                 f.bool_chain += 1;
@@ -1095,6 +1315,7 @@ fn validate_shell_complexity_inner(
                                 total_pipe = total_pipe.saturating_sub(f.pipe_chain);
                                 f.pipe_chain = 0;
                                 f.in_word = false;
+                                f.at_cmd_start = true;
                             }
                             check_limits(nest_depth, total_bool, total_pipe)?;
                             i += 2;
@@ -1103,17 +1324,86 @@ fn validate_shell_complexity_inner(
                                 f.pipe_chain += 1;
                                 total_pipe += 1;
                                 f.in_word = false;
+                                f.at_cmd_start = true;
                             }
                             check_limits(nest_depth, total_bool, total_pipe)?;
                             i += if bytes.get(i + 1) == Some(&b'&') { 2 } else { 1 };
                         }
                     }
                     b'>' | b'<' => {
+                        while stack.last().is_some_and(|f| f.kind == ShellScanScope::BraceWord) {
+                            if let Some(popped) = stack.pop() {
+                                nest_depth = nest_depth.saturating_sub(1);
+                                total_bool = total_bool.saturating_sub(popped.bool_chain);
+                                total_pipe = total_pipe.saturating_sub(popped.pipe_chain);
+                            }
+                        }
                         if let Some(f) = stack.last_mut() {
                             f.in_word = false;
                         }
                         let two = bytes.get(i..i + 2);
-                        if matches!(
+                        if two == Some(b"<<") && bytes.get(i + 2) != Some(&b'<') {
+                            let mut j = i + 2;
+                            let strip_tabs = if bytes.get(j) == Some(&b'-') {
+                                j += 1;
+                                true
+                            } else {
+                                false
+                            };
+                            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                                j += 1;
+                            }
+                            let mut delim = Vec::new();
+                            let mut is_quoted = false;
+                            while j < bytes.len()
+                                && !matches!(
+                                    bytes[j],
+                                    b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+                                )
+                            {
+                                match bytes[j] {
+                                    b'\'' => {
+                                        is_quoted = true;
+                                        j += 1;
+                                        while j < bytes.len() && bytes[j] != b'\'' {
+                                            delim.push(bytes[j]);
+                                            j += 1;
+                                        }
+                                        if j < bytes.len() {
+                                            j += 1;
+                                        }
+                                    }
+                                    b'"' => {
+                                        is_quoted = true;
+                                        j += 1;
+                                        while j < bytes.len() && bytes[j] != b'"' {
+                                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                                j += 1;
+                                            }
+                                            delim.push(bytes[j]);
+                                            j += 1;
+                                        }
+                                        if j < bytes.len() {
+                                            j += 1;
+                                        }
+                                    }
+                                    b'\\' if j + 1 < bytes.len() => {
+                                        is_quoted = true;
+                                        j += 1;
+                                        delim.push(bytes[j]);
+                                        j += 1;
+                                    }
+                                    ch => {
+                                        delim.push(ch);
+                                        j += 1;
+                                    }
+                                }
+                            }
+                            if !delim.is_empty() {
+                                pending_heredocs.push_back((delim, strip_tabs, is_quoted));
+                            }
+                            i = j;
+                        } else if matches!(
                             two,
                             Some(b">>" | b">|" | b">&" | b"<<" | b"<&")
                         ) {
@@ -1145,16 +1435,31 @@ fn validate_shell_complexity_inner(
                         i += 1;
                     }
                     b'{' => {
-                        if let Some(f) = stack.last_mut() {
-                            f.in_word = true;
+                        let is_cmd_group = stack
+                            .last()
+                            .is_some_and(|f| !f.in_word && f.at_cmd_start)
+                            && matches!(
+                                bytes.get(i + 1),
+                                Some(b' ' | b'\t' | b'\r' | b'\n' | b';')
+                            );
+                        if !is_cmd_group {
+                            if let Some(f) = stack.last_mut() {
+                                f.in_word = true;
+                            }
                         }
                         nest_depth += 1;
                         check_limits(nest_depth, total_bool, total_pipe)?;
-                        stack.push(ShellScanFrame::new(ShellScanScope::Brace));
+                        stack.push(ShellScanFrame::new(if is_cmd_group {
+                            ShellScanScope::BraceGroup
+                        } else {
+                            ShellScanScope::BraceWord
+                        }));
                         i += 1;
                     }
                     b'}' => {
-                        if stack.last().is_some_and(|f| f.kind == ShellScanScope::Brace) {
+                        if stack.last().is_some_and(|f| {
+                            matches!(f.kind, ShellScanScope::BraceGroup | ShellScanScope::BraceWord)
+                        }) {
                             if let Some(popped) = stack.pop() {
                                 nest_depth = nest_depth.saturating_sub(1);
                                 total_bool = total_bool.saturating_sub(popped.bool_chain);
@@ -1180,12 +1485,20 @@ fn validate_shell_complexity_inner(
 }
 
 fn is_option_value_equals(bytes: &[u8], i: usize) -> bool {
-    if i == 0 || bytes[i - 1] != b'=' {
+    // Accept both `--opt=/v/...`, `--opt="/v/..."`, `--opt='/v/...'`, and `"--opt=/v/..."`.
+    let mut eq_end = i;
+    if eq_end > 0 && matches!(bytes[eq_end - 1], b'"' | b'\'') {
+        eq_end -= 1;
+    }
+    if eq_end == 0 || bytes[eq_end - 1] != b'=' {
         return false;
     }
-    let mut j = i - 1;
+    let mut j = eq_end - 1;
     while j > 0 && !is_shell_op_byte(bytes[j - 1]) {
         j -= 1;
+    }
+    if matches!(bytes.get(j), Some(b'"' | b'\'')) {
+        j += 1;
     }
     bytes.get(j) == Some(&b'-')
 }
@@ -1207,7 +1520,7 @@ fn msys_drive_exists(letter: u8) -> bool {
     }
 }
 
-fn find_cmd_subst_close(cmd: &str, start_paren: usize) -> Option<usize> {
+pub(super) fn find_cmd_subst_close(cmd: &str, start_paren: usize) -> Option<usize> {
     find_cmd_subst_close_depth(cmd, start_paren, 0)
 }
 
@@ -1269,7 +1582,7 @@ fn find_cmd_subst_close_depth(cmd: &str, start_paren: usize, rec_depth: usize) -
     None
 }
 
-fn find_arith_close(cmd: &str, start: usize) -> Option<usize> {
+pub(super) fn find_arith_close(cmd: &str, start: usize) -> Option<usize> {
     find_arith_close_depth(cmd, start, 0)
 }
 
@@ -2106,10 +2419,21 @@ pub(super) fn parse_param_spec(body: &str) -> Result<ParamSpec<'_>, String> {
     Ok(ParamSpec { var, op })
 }
 
-fn find_param_close(cmd: &str, dollar_pos: usize) -> Option<usize> {
+pub(super) fn find_param_close(cmd: &str, dollar_pos: usize, outer_dq: bool) -> Option<usize> {
+    find_param_close_depth(cmd, dollar_pos, outer_dq, 0)
+}
+
+fn find_param_close_depth(
+    cmd: &str,
+    dollar_pos: usize,
+    outer_dq: bool,
+    depth: usize,
+) -> Option<usize> {
+    if depth > MAX_SHELL_NEST_DEPTH {
+        return None;
+    }
     let bytes = cmd.as_bytes();
     let mut i = dollar_pos + 2;
-    let mut brace_depth = 1usize;
     let mut in_sq = false;
     let mut in_dq = false;
     while i < bytes.len() {
@@ -2127,7 +2451,7 @@ fn find_param_close(cmd: &str, dollar_pos: usize) -> Option<usize> {
             i += 1 + next_ch.len_utf8();
             continue;
         }
-        if b == b'\'' && !in_dq {
+        if b == b'\'' && !outer_dq && !in_dq {
             in_sq = true;
             i += 1;
             continue;
@@ -2137,22 +2461,36 @@ fn find_param_close(cmd: &str, dollar_pos: usize) -> Option<usize> {
             i += 1;
             continue;
         }
+        if b == b'`' {
+            let mut j = i + 1;
+            let mut was_escape = false;
+            let mut closed = None;
+            while j < bytes.len() {
+                let c = bytes[j];
+                if c == b'`' && !was_escape {
+                    closed = Some(j);
+                    break;
+                }
+                was_escape = !was_escape && c == b'\\';
+                j += 1;
+            }
+            i = closed? + 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"$((") {
+            i = find_arith_close(cmd, i)?;
+            continue;
+        }
         if bytes[i..].starts_with(b"$(") {
             i = find_cmd_subst_close(cmd, i + 1)?;
             continue;
         }
         if bytes[i..].starts_with(b"${") {
-            brace_depth += 1;
-            i += 2;
+            i = find_param_close_depth(cmd, i, outer_dq || in_dq, depth + 1)?;
             continue;
         }
-        if b == b'}' {
-            brace_depth -= 1;
-            if brace_depth == 0 {
-                return Some(i + 1);
-            }
-            i += 1;
-            continue;
+        if b == b'}' && !in_dq {
+            return Some(i + 1);
         }
         let ch = cmd[i..].chars().next()?;
         i += ch.len_utf8();
@@ -2190,6 +2528,14 @@ pub(super) fn decode_hex(s: &str) -> Result<String, String> {
         raw.push((hi << 4) | lo);
     }
     String::from_utf8(raw).map_err(|_| "non-utf8 parameter spec".to_string())
+}
+
+pub(super) fn decode_param_payload(raw: &str) -> Result<(bool, String), String> {
+    if let Some(hex) = raw.strip_prefix('q') {
+        Ok((true, decode_hex(hex)?))
+    } else {
+        Ok((false, decode_hex(raw)?))
+    }
 }
 
 /// Validates and rewrites POSIX `${...}` parameter expansions before `$(( ))` and `parser::parse`.
@@ -2260,11 +2606,12 @@ fn preprocess_param_expansions_depth(cmd: &str, depth: usize) -> Result<String, 
             }
         }
         if bytes[i..].starts_with(b"${") {
-            let close = find_param_close(cmd, i)
+            let close = find_param_close(cmd, i, in_dq)
                 .ok_or_else(|| "shell parse error: unclosed parameter expansion `${`".to_string())?;
             let body = &cmd[i + 2..close - 1];
             let _spec = parse_param_spec(body)?;
-            out.push_str(&format!("$({PARAM_EXEC_INTERNAL} {})", encode_hex(body)));
+            let prefix = if in_dq { "q" } else { "" };
+            out.push_str(&format!("$({PARAM_EXEC_INTERNAL} {prefix}{})", encode_hex(body)));
             i = close;
             continue;
         }
