@@ -104,6 +104,206 @@ impl TimeWindow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct NaiveDate {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+}
+
+impl std::fmt::Display for NaiveDate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+}
+
+impl NaiveDate {
+    pub fn from_ymd_opt(year: i32, month: u8, day: u8) -> Option<Self> {
+        if !(1970..=9999).contains(&year) || !(1..=12).contains(&month) {
+            return None;
+        }
+        let max_day = days_in_month(year, month);
+        if day < 1 || day > max_day {
+            return None;
+        }
+        Some(Self { year, month, day })
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        let bytes = s.as_bytes();
+        if bytes.len() != 10
+            || bytes[4] != b'-'
+            || bytes[7] != b'-'
+            || !bytes[..4].iter().all(u8::is_ascii_digit)
+            || !bytes[5..7].iter().all(u8::is_ascii_digit)
+            || !bytes[8..10].iter().all(u8::is_ascii_digit)
+        {
+            return Err(format!("invalid date '{s}': expected YYYY-MM-DD"));
+        }
+        let year: i32 = s[..4]
+            .parse()
+            .map_err(|_| format!("invalid date '{s}': expected YYYY-MM-DD"))?;
+        let month: u8 = s[5..7]
+            .parse()
+            .map_err(|_| format!("invalid date '{s}': expected YYYY-MM-DD"))?;
+        let day: u8 = s[8..10]
+            .parse()
+            .map_err(|_| format!("invalid date '{s}': expected YYYY-MM-DD"))?;
+        Self::from_ymd_opt(year, month, day)
+            .ok_or_else(|| format!("invalid calendar date '{s}'"))
+    }
+
+    pub fn add_days(self, delta: i64) -> Self {
+        let z = days_from_civil(self.year, self.month, self.day).saturating_add(delta);
+        civil_from_days(z.max(0))
+    }
+
+    pub fn local_start_ms(self) -> u64 {
+        local_ymd_hms_ms(self.year, self.month, self.day, 0, 0, 0, 0)
+    }
+
+    pub fn local_end_ms(self) -> u64 {
+        local_ymd_hms_ms(self.year, self.month, self.day, 23, 59, 59, 999)
+    }
+}
+
+fn is_leap_year(year: i32) -> bool {
+    year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+}
+
+fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days since 1970-01-01).
+fn days_from_civil(year: i32, month: u8, day: u8) -> i64 {
+    let y = year as i64 - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let m = month as i64;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Howard Hinnant's days-to-civil algorithm (inverse of `days_from_civil`).
+fn civil_from_days(z: i64) -> NaiveDate {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = (y + if m <= 2 { 1 } else { 0 }) as i32;
+    NaiveDate {
+        year,
+        month: m as u8,
+        day: d as u8,
+    }
+}
+
+fn local_ymd_hms_ms(
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    ms: u16,
+) -> u64 {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::{
+            SystemTimeToFileTime, TzSpecificLocalTimeToSystemTime,
+        };
+        const UNIX_EPOCH_WINDOWS_TICKS: u64 = 116_444_736_000_000_000;
+        let local_st = SYSTEMTIME {
+            wYear: year as u16,
+            wMonth: month as u16,
+            wDayOfWeek: 0,
+            wDay: day as u16,
+            wHour: hour,
+            wMinute: minute,
+            wSecond: second,
+            wMilliseconds: ms,
+        };
+        let mut utc_st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+        let mut ft: FILETIME = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            TzSpecificLocalTimeToSystemTime(std::ptr::null(), &local_st, &mut utc_st) != 0
+                && SystemTimeToFileTime(&utc_st, &mut ft) != 0
+        };
+        if ok {
+            let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+            return ticks.saturating_sub(UNIX_EPOCH_WINDOWS_TICKS) / 10_000;
+        }
+    }
+    let days = days_from_civil(year, month, day).max(0) as u64;
+    days * 86_400_000
+        + (hour as u64) * 3_600_000
+        + (minute as u64) * 60_000
+        + (second as u64) * 1_000
+        + (ms as u64)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DateRange {
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+}
+
+impl DateRange {
+    pub fn new(from: Option<NaiveDate>, to: Option<NaiveDate>) -> Result<Self, String> {
+        if let (Some(f), Some(t)) = (from, to) {
+            if f > t {
+                return Err(format!(
+                    "invalid date range: 'from' ({f}) cannot be after 'to' ({t})"
+                ));
+            }
+        }
+        Ok(Self { from, to })
+    }
+
+    pub fn parse(from: Option<&str>, to: Option<&str>) -> Result<Self, String> {
+        let parsed_from = match from.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Some(NaiveDate::parse(s)?),
+            None => None,
+        };
+        let parsed_to = match to.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => Some(NaiveDate::parse(s)?),
+            None => None,
+        };
+        Self::new(parsed_from, parsed_to)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.from.is_none() && self.to.is_none()
+    }
+
+    pub fn bounds_ms(&self) -> (Option<u64>, Option<u64>) {
+        (
+            self.from.map(NaiveDate::local_start_ms),
+            self.to.map(NaiveDate::local_end_ms),
+        )
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct MeasuredTotals {
     pub events: u64,
@@ -314,6 +514,10 @@ impl SavingsConfig {
 #[derive(Debug, Clone, Serialize)]
 pub struct DashboardSnapshot {
     pub window: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_date: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_date: Option<String>,
     pub now_ms: u64,
     pub client_filter: Option<String>,
     pub project_filter: Option<String>,
@@ -1875,9 +2079,33 @@ pub fn aggregate(
     aggregate_with_alerts_since(events, window, client_filter, project_filter, agents, now_ms, 0)
 }
 
+#[cfg(test)]
 pub fn aggregate_with_alerts_since(
     events: &[MetricEvent],
     window: TimeWindow,
+    client_filter: Option<&str>,
+    project_filter: Option<&str>,
+    agents: Vec<AgentStatus>,
+    now_ms: u64,
+    alerts_since_ms: u64,
+) -> DashboardSnapshot {
+    aggregate_with_date_range(
+        events,
+        window,
+        DateRange::default(),
+        client_filter,
+        project_filter,
+        agents,
+        now_ms,
+        alerts_since_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn aggregate_with_date_range(
+    events: &[MetricEvent],
+    window: TimeWindow,
+    date_range: DateRange,
     client_filter: Option<&str>,
     project_filter: Option<&str>,
     agents: Vec<AgentStatus>,
@@ -1889,6 +2117,7 @@ pub fn aggregate_with_alerts_since(
         TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
         TimeWindow::All => 0,
     };
+    let range_bounds = date_range.bounds_ms();
 
     let c_filter = client_filter
         .map(str::trim)
@@ -1901,7 +2130,15 @@ pub fn aggregate_with_alerts_since(
 
     let in_window: Vec<&MetricEvent> = events
         .iter()
-        .filter(|e| window == TimeWindow::All || e.ts >= cutoff)
+        .filter(|e| {
+            if !date_range.is_empty() {
+                let after_from = range_bounds.0.is_none_or(|s| e.ts >= s);
+                let before_to = range_bounds.1.is_none_or(|end| e.ts <= end);
+                after_from && before_to
+            } else {
+                window == TimeWindow::All || e.ts >= cutoff
+            }
+        })
         .collect();
 
     let mut client_set: HashSet<String> = HashSet::new();
@@ -2005,8 +2242,8 @@ pub fn aggregate_with_alerts_since(
         totals.p95_ms = latencies[p95_idx].max(totals.median_ms);
     }
 
-    // Rolling time buckets
-    let buckets = build_buckets(&filtered, window, now_ms);
+    // Rolling or date-range time buckets
+    let buckets = build_buckets(&filtered, window, date_range, range_bounds, now_ms);
 
     // Per-client comparison rows (merged with install.rs status)
     #[derive(Default)]
@@ -2142,7 +2379,7 @@ pub fn aggregate_with_alerts_since(
         alert_builtin_jobs,
         alert_external_jobs,
         &agents,
-        c_filter.is_some() || p_filter.is_some(),
+        c_filter.is_some() || p_filter.is_some() || !date_range.is_empty(),
         alerts_since_ms > 0,
     );
 
@@ -2151,7 +2388,13 @@ pub fn aggregate_with_alerts_since(
     recent.truncate(50);
 
     DashboardSnapshot {
-        window: window.label(),
+        window: if date_range.is_empty() {
+            window.label()
+        } else {
+            "custom"
+        },
+        from_date: date_range.from.map(|d| d.to_string()),
+        to_date: date_range.to.map(|d| d.to_string()),
         now_ms,
         client_filter: c_filter,
         project_filter: p_filter,
@@ -2171,48 +2414,151 @@ pub fn aggregate_with_alerts_since(
     }
 }
 
-fn build_buckets(events: &[&MetricEvent], window: TimeWindow, now_ms: u64) -> Vec<TimeBucket> {
-    let (count, span_ms, start_ms) = match window {
-        TimeWindow::H24 => {
-            let hour = 60 * 60 * 1_000u64;
-            (24usize, hour, now_ms.saturating_sub(24 * hour))
+fn empty_bucket(start_ms: u64, end_ms: u64) -> TimeBucket {
+    TimeBucket {
+        start_ms,
+        end_ms,
+        events: 0,
+        commands: 0,
+        turns_avoided: 0,
+        bytes_saved: 0,
+        sent_b: 0,
+        spills: 0,
+        failures: 0,
+    }
+}
+
+fn build_buckets(
+    events: &[&MetricEvent],
+    window: TimeWindow,
+    date_range: DateRange,
+    range_bounds: (Option<u64>, Option<u64>),
+    now_ms: u64,
+) -> Vec<TimeBucket> {
+    let hour = 60 * 60 * 1_000u64;
+    let day = 24 * hour;
+
+    let mut buckets: Vec<TimeBucket> = if !date_range.is_empty() {
+        match (date_range.from, date_range.to) {
+            (Some(f), Some(t)) if f == t => {
+                // Single local calendar day: 24 evenly partitioned buckets covering [start, end]
+                let start_ms = f.local_start_ms();
+                let end_ms = f.local_end_ms().max(start_ms.saturating_add(1));
+                let total_span = end_ms.saturating_sub(start_ms).saturating_add(1);
+                let step = total_span.div_ceil(24).max(1);
+                (0..24usize)
+                    .map(|i| {
+                        let s = start_ms + (i as u64) * step;
+                        let e = if i == 23 {
+                            end_ms.max(s.saturating_add(1))
+                        } else {
+                            s + step
+                        };
+                        empty_bucket(s, e)
+                    })
+                    .collect()
+            }
+            (Some(f), Some(t)) => {
+                // Bounded multi-day range: exact calendar-day buckets up to 31 days (DST-safe)
+                let cal_days = (days_from_civil(t.year, t.month, t.day)
+                    - days_from_civil(f.year, f.month, f.day)
+                    + 1)
+                .max(1) as usize;
+                if cal_days <= 31 {
+                    (0..cal_days)
+                        .map(|i| {
+                            let d = f.add_days(i as i64);
+                            let s = d.local_start_ms();
+                            let e = d.local_end_ms().saturating_add(1).max(s.saturating_add(1));
+                            empty_bucket(s, e)
+                        })
+                        .collect()
+                } else {
+                    let start_ms = f.local_start_ms();
+                    let end_ms = t.local_end_ms().max(start_ms.saturating_add(1));
+                    let total_span = end_ms.saturating_sub(start_ms).saturating_add(1);
+                    let n = 14usize;
+                    let step = total_span.div_ceil(n as u64).max(1);
+                    (0..n)
+                        .map(|i| {
+                            let s = start_ms + (i as u64) * step;
+                            let e = if i + 1 == n {
+                                end_ms.max(s + step)
+                            } else {
+                                s + step
+                            };
+                            empty_bucket(s, e)
+                        })
+                        .collect()
+                }
+            }
+            _ => {
+                // Open-ended range (`from` only or `to` only)
+                let range_end_raw = range_bounds
+                    .1
+                    .unwrap_or_else(|| now_ms.max(range_bounds.0.unwrap_or(0)));
+                let range_start = range_bounds.0.unwrap_or_else(|| {
+                    events
+                        .iter()
+                        .map(|e| e.ts)
+                        .min()
+                        .unwrap_or_else(|| range_end_raw.saturating_sub(7 * day))
+                });
+                let range_end = range_end_raw.max(range_start.saturating_add(1));
+                let total_span = range_end.saturating_sub(range_start).saturating_add(1);
+                let days = total_span.div_ceil(day) as usize;
+                let n = if days <= 31 { days.max(2) } else { 14 };
+                let step = total_span.div_ceil(n as u64).max(1);
+                (0..n)
+                    .map(|i| {
+                        let s = range_start + (i as u64) * step;
+                        let e = if i + 1 == n {
+                            range_end.max(s + step)
+                        } else {
+                            s + step
+                        };
+                        empty_bucket(s, e)
+                    })
+                    .collect()
+            }
         }
-        TimeWindow::D7 => {
-            let day = 24 * 60 * 60 * 1_000u64;
-            (7usize, day, now_ms.saturating_sub(7 * day))
-        }
-        TimeWindow::All => {
-            let min_ts = events.iter().map(|e| e.ts).min().unwrap_or(now_ms);
-            let total_span = now_ms.saturating_sub(min_ts).max(24 * 60 * 60 * 1_000);
-            let n = 14usize;
-            let step = total_span.div_ceil(n as u64).max(1);
-            (n, step, now_ms.saturating_sub(step * n as u64))
-        }
+    } else {
+        let (count, span_ms, start_ms) = match window {
+            TimeWindow::H24 => (24usize, hour, now_ms.saturating_sub(24 * hour)),
+            TimeWindow::D7 => (7usize, day, now_ms.saturating_sub(7 * day)),
+            TimeWindow::All => {
+                let min_ts = events.iter().map(|e| e.ts).min().unwrap_or(now_ms);
+                let total_span = now_ms.saturating_sub(min_ts).max(day);
+                let n = 14usize;
+                let step = total_span.div_ceil(n as u64).max(1);
+                (n, step, now_ms.saturating_sub(step * n as u64))
+            }
+        };
+        (0..count)
+            .map(|i| {
+                let s = start_ms + (i as u64) * span_ms;
+                let e = if i + 1 == count {
+                    now_ms.max(s + span_ms)
+                } else {
+                    s + span_ms
+                };
+                empty_bucket(s, e)
+            })
+            .collect()
     };
 
-    let mut buckets: Vec<TimeBucket> = (0..count)
-        .map(|i| {
-            let s = start_ms + (i as u64) * span_ms;
-            let e = if i + 1 == count { now_ms.max(s + span_ms) } else { s + span_ms };
-            TimeBucket {
-                start_ms: s,
-                end_ms: e,
-                events: 0,
-                commands: 0,
-                turns_avoided: 0,
-                bytes_saved: 0,
-                sent_b: 0,
-                spills: 0,
-                failures: 0,
-            }
-        })
-        .collect();
-
+    let Some(first_start) = buckets.first().map(|b| b.start_ms) else {
+        return buckets;
+    };
+    let last_idx = buckets.len() - 1;
     for ev in events {
-        if ev.ts < start_ms {
+        if ev.ts < first_start {
             continue;
         }
-        let idx = (((ev.ts - start_ms) / span_ms.max(1)) as usize).min(count - 1);
+        let idx = buckets
+            .partition_point(|b| b.start_ms <= ev.ts)
+            .saturating_sub(1)
+            .min(last_idx);
         let b = &mut buckets[idx];
         b.events += 1;
         b.commands += ev.jobs as u64;
@@ -2557,9 +2903,15 @@ fn build_host_spill_alert(risks: &[&MetricEvent], is_antigravity: bool) -> Diagn
 
 pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
     let mut out = String::new();
+    let window_label = match (&snap.from_date, &snap.to_date) {
+        (Some(f), Some(t)) if f == t => f.clone(),
+        (Some(f), Some(t)) => format!("{f}..{t}"),
+        (Some(f), None) => format!("{f}.."),
+        (None, Some(t)) => format!("..{t}"),
+        (None, None) => snap.window.to_string(),
+    };
     out.push_str(&format!(
-        "fastsh stats ({}) — MEASURED ledger + config check\n",
-        snap.window
+        "fastsh stats ({window_label}) — MEASURED ledger + config check\n"
     ));
     out.push_str("====================================================\n");
 
@@ -4124,5 +4476,156 @@ mod tests {
             "detail: {}",
             ext_alert.detail
         );
+    }
+
+    fn make_dated_event(ts: u64, client: &str, project: &str) -> MetricEvent {
+        MetricEvent {
+            v: 1,
+            ts,
+            client: client.to_string(),
+            project: project.to_string(),
+            tool: "run".to_string(),
+            ops: vec!["echo".to_string()],
+            op_sig: "sig1".to_string(),
+            jobs: 2,
+            builtin: 2,
+            external: 0,
+            failed: 0,
+            timed_out: 0,
+            reaped: 0,
+            dag: false,
+            web_hits: 0,
+            web_cached: 0,
+            effective_raw_b: 1000,
+            web_raw_b: 0,
+            sent_b: 250,
+            spilled: false,
+            host_spill_risk: false,
+            ms: 10,
+            slowest_ms: 10,
+            slowest_op: None,
+        }
+    }
+
+    #[test]
+    fn date_range_parsing_calendar_math_and_validation() {
+        let leap = NaiveDate::parse("2024-02-29").unwrap();
+        assert_eq!(
+            leap,
+            NaiveDate {
+                year: 2024,
+                month: 2,
+                day: 29
+            }
+        );
+        assert_eq!(leap.add_days(1), NaiveDate::parse("2024-03-01").unwrap());
+        assert_eq!(
+            NaiveDate::parse("2025-12-31").unwrap().add_days(1),
+            NaiveDate::parse("2026-01-01").unwrap()
+        );
+        assert_eq!(
+            civil_from_days(days_from_civil(1970, 1, 1)),
+            NaiveDate::parse("1970-01-01").unwrap()
+        );
+        assert!(NaiveDate::parse("2025-02-29").is_err());
+        assert!(NaiveDate::parse("2025-13-01").is_err());
+        assert!(NaiveDate::parse("2025-1-1").is_err());
+        assert!(NaiveDate::parse("not-a-date").is_err());
+
+        let empty = DateRange::parse(None, Some("  ")).unwrap();
+        assert!(empty.is_empty());
+
+        let err = DateRange::parse(Some("2026-05-10"), Some("2026-05-09")).unwrap_err();
+        assert!(err.contains("after"));
+    }
+
+    #[test]
+    fn date_range_filters_multi_day_inclusively_with_exact_calendar_buckets() {
+        let d1 = NaiveDate::parse("2026-06-10").unwrap();
+        let d2 = NaiveDate::parse("2026-06-12").unwrap();
+        let d3 = NaiveDate::parse("2026-06-13").unwrap();
+
+        let before = make_dated_event(d1.local_start_ms().saturating_sub(1), "codex", "p1");
+        let on_d1 = make_dated_event(d1.local_start_ms() + 3_600_000, "codex", "p1");
+        let on_d2 = make_dated_event(d2.local_end_ms() - 1_000, "claude-code", "p2");
+        let after = make_dated_event(d3.local_start_ms(), "codex", "p1");
+
+        let range = DateRange::new(Some(d1), Some(d2)).unwrap();
+        let snap = aggregate_with_date_range(
+            &[before, on_d1, on_d2, after],
+            TimeWindow::H24,
+            range,
+            None,
+            None,
+            Vec::new(),
+            d3.local_end_ms(),
+            0,
+        );
+
+        assert_eq!(snap.window, "custom");
+        assert_eq!(snap.from_date.as_deref(), Some("2026-06-10"));
+        assert_eq!(snap.to_date.as_deref(), Some("2026-06-12"));
+        assert_eq!(snap.total_ledger_events, 4);
+        assert_eq!(snap.filtered_events, 2);
+        assert_eq!(snap.totals.events, 2);
+        assert_eq!(snap.totals.commands, 4);
+        assert_eq!(snap.totals.bytes_saved, 1500);
+        assert_eq!(snap.buckets.len(), 3);
+        assert_eq!(snap.buckets[0].events, 1);
+        assert_eq!(snap.buckets[1].events, 0);
+        assert_eq!(snap.buckets[2].events, 1);
+        assert!(format_stats_cli(&snap).contains("2026-06-10..2026-06-12"));
+    }
+
+    #[test]
+    fn date_range_single_day_and_open_ended_to_only_boundaries() {
+        let day = NaiveDate::parse("2026-03-15").unwrap();
+        let start_ms = day.local_start_ms();
+        let end_ms = day.local_end_ms();
+        assert!(end_ms > start_ms);
+        assert!(end_ms - start_ms >= 23 * 3_600_000);
+        assert!(end_ms - start_ms <= 25 * 3_600_000);
+
+        let just_before = make_dated_event(start_ms.saturating_sub(1), "antigravity", "p");
+        let exact_start = make_dated_event(start_ms, "antigravity", "p");
+        let exact_end = make_dated_event(end_ms, "antigravity", "p");
+        let just_after = make_dated_event(end_ms + 1, "antigravity", "p");
+
+        let range = DateRange::new(Some(day), Some(day)).unwrap();
+        let snap = aggregate_with_date_range(
+            &[just_before, exact_start, exact_end, just_after],
+            TimeWindow::H24,
+            range,
+            None,
+            None,
+            Vec::new(),
+            end_ms + 10_000,
+            0,
+        );
+
+        assert_eq!(snap.filtered_events, 2);
+        assert_eq!(snap.totals.events, 2);
+        assert_eq!(snap.buckets.len(), 24);
+        assert_eq!(snap.buckets[0].events, 1);
+        assert_eq!(snap.buckets[23].events, 1);
+        assert!(format_stats_cli(&snap).contains("(2026-03-15)"));
+
+        // Open-ended `--to` on an empty ledger must stay anchored to `to`, not jump to `now_ms`.
+        let hist_to = NaiveDate::parse("2026-01-10").unwrap();
+        let future_now = NaiveDate::parse("2026-12-10").unwrap().local_end_ms();
+        let to_only = DateRange::new(None, Some(hist_to)).unwrap();
+        let snap_to = aggregate_with_date_range(
+            &[],
+            TimeWindow::H24,
+            to_only,
+            None,
+            None,
+            Vec::new(),
+            future_now,
+            0,
+        );
+        assert!(!snap_to.buckets.is_empty());
+        assert!(snap_to.buckets.last().unwrap().end_ms <= hist_to.local_end_ms() + 86_400_000);
+        assert!(snap_to.buckets.first().unwrap().start_ms < hist_to.local_end_ms());
     }
 }

@@ -191,6 +191,42 @@
     border-color: var(--hair-strong);
   }
 
+  .date-range-bar {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 0.55rem;
+    padding: 0.45rem 0 0.7rem;
+    border-bottom: 1px solid var(--hair);
+    margin-bottom: 0.5rem;
+  }
+
+  .date-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.8rem;
+    color: var(--ink-2);
+  }
+
+  .date-input {
+    height: 1.93rem;
+    padding: 0 0.5rem;
+    border: 1px solid var(--hair);
+    border-radius: 4px;
+    background: var(--surface);
+    color: var(--ink);
+    font-size: 0.82rem;
+    font-family: inherit;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .date-input:focus {
+    outline: none;
+    border-color: var(--ink-2);
+  }
+
   .icon-btn {
     width: 1.93rem;
     height: 1.93rem;
@@ -210,8 +246,8 @@
     background: var(--surface);
     color: var(--ink);
   }
-  [data-theme="dark"] .lang-sel { color-scheme: dark; }
-  [data-theme="light"] .lang-sel { color-scheme: light; }
+  [data-theme="dark"] .lang-sel, [data-theme="dark"] .date-input { color-scheme: dark; }
+  [data-theme="light"] .lang-sel, [data-theme="light"] .date-input { color-scheme: light; }
 
   /* Overflow popover */
   .menu-pop {
@@ -1039,6 +1075,19 @@
     </div>
   </header>
 
+  <div class="date-range-bar" id="dateRangeBar" role="group" aria-label="Custom date range" data-i18n-aria="date.rangeAria">
+    <label class="date-field">
+      <span data-i18n="date.from">From</span>
+      <input type="date" class="date-input" id="dateFrom" aria-label="From" data-i18n-aria="date.from">
+    </label>
+    <label class="date-field">
+      <span data-i18n="date.to">To</span>
+      <input type="date" class="date-input" id="dateTo" aria-label="To" data-i18n-aria="date.to">
+    </label>
+    <button type="button" class="hdr-btn" id="applyDateBtn" data-i18n="date.apply">Apply</button>
+    <button type="button" class="hdr-btn" id="resetDateBtn" data-i18n="date.reset">Reset</button>
+  </div>
+
   <div class="alert-ribbon" id="alertRibbon">
     <div class="alert-ribbon-left">
       <span class="dot dot-warn" id="alertRibbonDot"></span>
@@ -1213,6 +1262,12 @@
       "aria.primarySummary": "Primary telemetry summary",
       "aria.chartSeries": "Chart series",
       "win.all": "All",
+      "date.rangeAria": "Custom date range",
+      "date.from": "From",
+      "date.to": "To",
+      "date.apply": "Apply",
+      "date.reset": "Reset",
+      "date.invalidOrder": "Start date cannot be after end date",
       "hdr.toggleTheme": "Toggle theme (T)",
       "hdr.share": "Share",
       "hdr.moreActions": "More actions",
@@ -1369,6 +1424,12 @@
       "aria.primarySummary": "主要テレメトリ概要",
       "aria.chartSeries": "グラフ系列",
       "win.all": "全期間",
+      "date.rangeAria": "カスタム期間",
+      "date.from": "開始",
+      "date.to": "終了",
+      "date.apply": "適用",
+      "date.reset": "リセット",
+      "date.invalidOrder": "開始日は終了日以前にしてください",
       "hdr.toggleTheme": "テーマ切替 (T)",
       "hdr.share": "共有",
       "hdr.moreActions": "その他の操作",
@@ -1519,6 +1580,12 @@
       "aria.primarySummary": "核心统计摘要",
       "aria.chartSeries": "图表系列",
       "win.all": "全部",
+      "date.rangeAria": "自定义日期范围",
+      "date.from": "开始",
+      "date.to": "结束",
+      "date.apply": "应用",
+      "date.reset": "重置",
+      "date.invalidOrder": "开始日期不能晚于结束日期",
       "hdr.toggleTheme": "切换主题 (T)",
       "hdr.share": "分享",
       "hdr.moreActions": "更多操作",
@@ -1888,8 +1955,11 @@
   const storedPresetRaw = lsGet("fastsh_rate_preset", "");
   const initialPreset = normalizePresetId(storedPresetRaw);
 
+  const initParams = new URLSearchParams(window.location.search);
   const st = {
     win: lsGet("fastsh_win", "24h"),
+    from: (initParams.get("from") || "").trim(),
+    to: (initParams.get("to") || "").trim(),
     chartMode: lsGet("fastsh_chart", "data"),
     theme: lsGet("fastsh_theme", "dark"),
     lang: "en",
@@ -2029,12 +2099,38 @@
     }
   }
 
+  function syncUrlDateParams() {
+    const url = new URL(window.location.href);
+    if (st.from) url.searchParams.set("from", st.from);
+    else url.searchParams.delete("from");
+    if (st.to) url.searchParams.set("to", st.to);
+    else url.searchParams.delete("to");
+    window.history.replaceState(null, "", url.pathname + url.search + url.hash);
+  }
+
+  function updateWinButtons() {
+    const customActive = Boolean(st.from || st.to);
+    document.querySelectorAll(".win-btn").forEach(btn => {
+      btn.classList.toggle("active", !customActive && btn.dataset.win === st.win);
+    });
+  }
+
+  function formatCustomRangeLabel(from, to) {
+    if (from && to) return from === to ? from : `${from} → ${to}`;
+    if (from) return `≥ ${from}`;
+    if (to) return `≤ ${to}`;
+    return tr("win.all");
+  }
+
   function setWindow(w) {
     st.win = w;
+    st.from = "";
+    st.to = "";
+    if ($("dateFrom")) $("dateFrom").value = "";
+    if ($("dateTo")) $("dateTo").value = "";
+    syncUrlDateParams();
     lsSet("fastsh_win", w);
-    document.querySelectorAll(".win-btn").forEach(btn => {
-      btn.classList.toggle("active", btn.dataset.win === w);
-    });
+    updateWinButtons();
     st.hoverIdx = -1;
     refresh(true);
   }
@@ -2077,6 +2173,8 @@
   function snapshotFingerprint(s) {
     return [
       s.window,
+      s.from_date || "",
+      s.to_date || "",
       s.client_filter || "",
       s.project_filter || "",
       s.total_ledger_events,
@@ -2091,6 +2189,8 @@
 
   function buildUrl() {
     const qs = new URLSearchParams({ window: st.win });
+    if (st.from) qs.set("from", st.from);
+    if (st.to) qs.set("to", st.to);
     if (st.client) qs.set("client", st.client);
     if (st.project) qs.set("project", st.project);
     return `/api/snapshot?${qs.toString()}`;
@@ -2111,7 +2211,15 @@
   async function refresh(force = false) {
     try {
       const res = await fetch(buildUrl(), { cache: "no-store" });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        let errMsg = `HTTP ${res.status}`;
+        try {
+          const payload = await res.json();
+          if (payload && payload.error) errMsg = payload.error;
+        } catch (_) {}
+        if (force) showToast(errMsg);
+        throw new Error(errMsg);
+      }
       const snap = await res.json();
       setLiveStatus(true);
       const fp = snapshotFingerprint(snap);
@@ -2621,10 +2729,12 @@
     }
   }
 
-  function fmtBucketTime(ms, win) {
+  function fmtBucketTime(ms, snap) {
     const d = new Date(ms);
     const loc = activeLocale();
-    if (win === "24h") {
+    const isHourly = snap.window === "24h"
+      || (snap.window === "custom" && Boolean(snap.from_date) && snap.from_date === snap.to_date);
+    if (isHourly) {
       return d.toLocaleTimeString(loc, { hour: "2-digit", minute: "2-digit", hour12: false });
     }
     return d.toLocaleDateString(loc, { month: "short", day: "numeric" });
@@ -2733,7 +2843,7 @@
     idxs.forEach((idx, pos) => {
       const b = buckets[idx];
       if (!b) return;
-      const lbl = fmtBucketTime(b.start_ms, snap.window);
+      const lbl = fmtBucketTime(b.start_ms, snap);
       const x = pos === 0 ? padL : pos === 2 ? w - padR : w / 2;
       ctx.textAlign = pos === 0 ? "left" : pos === 2 ? "right" : "center";
       ctx.fillText(lbl, x, h - 4);
@@ -2743,7 +2853,7 @@
     const readout = $("chartReadout");
     if (st.hoverIdx >= 0 && buckets[st.hoverIdx]) {
       const b = buckets[st.hoverIdx];
-      const lbl = fmtBucketTime(b.start_ms, snap.window);
+      const lbl = fmtBucketTime(b.start_ms, snap);
       if (st.chartMode === "data") {
         readout.textContent = tr("chart.hoverData", {
           lbl, saved: fmtBytes(b.bytes_saved), sent: fmtBytes(b.sent_b), cmds: b.commands
@@ -2848,7 +2958,11 @@
     ctx.textAlign = "left";
     ctx.fillText("fastsh", 76, 66);
 
-    const winLabel = snap.window === "all" ? tr("share.allTime") : tr("share.lastWin", { win: snap.window });
+    const winLabel = snap.window === "custom"
+      ? formatCustomRangeLabel(snap.from_date, snap.to_date)
+      : snap.window === "all"
+        ? tr("share.allTime")
+        : tr("share.lastWin", { win: snap.window });
     const stamp = new Date().toLocaleDateString(activeLocale(), { year: "numeric", month: "short", day: "numeric" });
     const hostName = st.client
       ? ((snap.by_client || []).find(c => c.id === st.client)?.name || clientLabel(st.client))
@@ -3134,7 +3248,46 @@
       $("moreMenu").classList.remove("open");
       st.client = null;
       st.project = null;
+      st.from = "";
+      st.to = "";
+      $("dateFrom").value = "";
+      $("dateTo").value = "";
+      syncUrlDateParams();
+      updateWinButtons();
+      st.hoverIdx = -1;
       refresh(true);
+    });
+
+    function applyDateRange() {
+      const fromVal = $("dateFrom").value.trim();
+      const toVal = $("dateTo").value.trim();
+      if (fromVal && toVal && fromVal > toVal) {
+        showToast(tr("date.invalidOrder"));
+        return;
+      }
+      st.from = fromVal;
+      st.to = toVal;
+      syncUrlDateParams();
+      updateWinButtons();
+      st.hoverIdx = -1;
+      refresh(true);
+    }
+
+    $("applyDateBtn").addEventListener("click", applyDateRange);
+    $("resetDateBtn").addEventListener("click", () => {
+      st.from = "";
+      st.to = "";
+      $("dateFrom").value = "";
+      $("dateTo").value = "";
+      syncUrlDateParams();
+      updateWinButtons();
+      st.hoverIdx = -1;
+      refresh(true);
+    });
+    [$("dateFrom"), $("dateTo")].forEach(inp => {
+      inp.addEventListener("keydown", e => {
+        if (e.key === "Enter") applyDateRange();
+      });
     });
 
     $("menuClearAlertsBtn").addEventListener("click", () => {
@@ -3169,7 +3322,8 @@
     $("downloadPngBtn").addEventListener("click", () => {
       renderShareCard();
       const a = document.createElement("a");
-      a.download = `fastsh-${st.win}.png`;
+      const suffix = (st.from || st.to) ? [st.from || "start", st.to || "now"].join("_") : st.win;
+      a.download = `fastsh-${suffix}.png`;
       a.href = $("shareCanvas").toDataURL("image/png");
       a.click();
     });
@@ -3274,9 +3428,9 @@
   registerCustomLocales(CUSTOM_LOCALES);
   applyTheme(st.theme);
   applyLang(detectDefaultLang(), false);
-  document.querySelectorAll(".win-btn").forEach(btn => {
-    btn.classList.toggle("active", btn.dataset.win === st.win);
-  });
+  $("dateFrom").value = st.from;
+  $("dateTo").value = st.to;
+  updateWinButtons();
   document.querySelectorAll(".mode-btn").forEach(btn => {
     btn.classList.toggle("active", btn.dataset.chart === st.chartMode);
   });
