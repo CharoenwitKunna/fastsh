@@ -575,6 +575,11 @@ pub fn check_path_within_root(root: &Path, candidate: &Path) -> Result<PathBuf, 
 
 /// Resolves an optional `cwd` string without `\\?\` verbatim prefixes.
 pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
+    let abs = resolve_cwd_target(cwd)?;
+    Ok(canonicalize_clean(&abs).unwrap_or_else(|_| normalize_lexical_components(&abs)))
+}
+
+fn resolve_cwd_target(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
     let base = std::env::current_dir()?;
     let target = match cwd {
         Some(raw) if !raw.trim().is_empty() => {
@@ -587,8 +592,46 @@ pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
         }
         _ => base,
     };
-    let abs = std::path::absolute(&target)?;
-    Ok(canonicalize_clean(&abs).unwrap_or_else(|_| normalize_lexical_components(&abs)))
+    Ok(std::path::absolute(&target)?)
+}
+
+/// Process-wide cache of resolved cwds, keyed by the lexical absolute
+/// target and validated by directory-ness plus the directory mtime.
+/// Only used on the no-`--root` path; rooted calls keep the full
+/// canonicalize. Misses fall back to the current resolution.
+static RESOLVED_CWD_CACHE: std::sync::Mutex<
+    Option<std::collections::HashMap<String, (PathBuf, std::time::SystemTime)>>,
+> = std::sync::Mutex::new(None);
+
+pub fn resolve_cwd_cached(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
+    let abs = resolve_cwd_target(cwd)?;
+    let key = abs.to_string_lossy().into_owned();
+    if let Ok(guard) = RESOLVED_CWD_CACHE.lock() {
+        if let Some(map) = guard.as_ref() {
+            if let Some((resolved, mtime)) = map.get(&key) {
+                if let Ok(meta) = fs::metadata(resolved) {
+                    if meta.is_dir() && meta.modified().ok() == Some(*mtime) {
+                        return Ok(resolved.clone());
+                    }
+                }
+            }
+        }
+    }
+    match canonicalize_clean(&abs) {
+        Ok(canon) => {
+            if let Ok(mtime) = fs::metadata(&canon).and_then(|m| m.modified()) {
+                if let Ok(mut guard) = RESOLVED_CWD_CACHE.lock() {
+                    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+                    if map.len() >= 32 {
+                        map.clear();
+                    }
+                    map.insert(key, (canon.clone(), mtime));
+                }
+            }
+            Ok(canon)
+        }
+        Err(_) => Ok(normalize_lexical_components(&abs)),
+    }
 }
 
 pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {

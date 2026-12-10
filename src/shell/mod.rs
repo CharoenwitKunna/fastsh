@@ -33,6 +33,33 @@ pub(crate) use fs_ops::{
 pub use preprocess::preprocess_command;
 pub(crate) use text_ops::RegexClassState;
 
+/// Line-writing helper for generic `std::io::Write` sinks used by the
+/// direct builtins, mirroring `ShellPipeWriter::write_line`.
+pub(crate) trait ShellWriteLine: std::io::Write {
+    fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+        self.write_all(line.as_bytes())?;
+        self.write_all(b"\n")
+    }
+}
+
+impl<T: std::io::Write + ?Sized> ShellWriteLine for T {}
+
+/// Owning `std::io::Write` adapter over a `deno_task_shell` pipe writer, so
+/// synchronous builtins can run against either a real pipe (deno path) or an
+/// in-memory capped sink (direct path) with no extra threads.
+pub(crate) struct ShellPipeWriterAdapter(pub(crate) deno_task_shell::ShellPipeWriter);
+
+impl std::io::Write for ShellPipeWriterAdapter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Cancellation handle wired to MCP `RequestContext.ct` or batch cancellation.
 #[derive(Clone, Default)]
 pub struct CancelHandle {
