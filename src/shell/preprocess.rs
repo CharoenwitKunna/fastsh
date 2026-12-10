@@ -854,10 +854,12 @@ pub fn preprocess_command(cmd: &str) -> String {
 //   cannot represent a group; a literal `fetch`, whose AST-walk
 //   pipe detection keys on the literal first word in
 //   `collect_pipeline_inner` (hiding it behind the wrapper would
-//   change piped versus unpiped handling); and literal segments with
-//   a trailing comment, which would swallow the rest of a wrapper
-//   segment (the subshell form's newline before the closing paren
-//   terminates the comment correctly).
+//   change piped versus unpiped handling); and non-stateful literal
+//   segments with a trailing comment, which would swallow the rest
+//   of a wrapper segment (the subshell form's newline before the
+//   closing paren terminates the comment correctly). Stateful
+//   literals with a trailing comment go through the wrapper with an
+//   appended newline instead, so their state change persists.
 // - Redirect forms fastsh does not support (`2>&-`, fds above 2, `<&n`,
 //   `>&file`, `<>`) are routed to the same internal command, which reports
 //   the unsupported form and returns before running anything, instead of
@@ -869,6 +871,42 @@ pub fn preprocess_command(cmd: &str) -> String {
 // heredoc operator bail out of the whole pass for the same reason.
 
 const MAX_MULTI_REDIRECTS: usize = 8;
+
+/// Literal command words whose effect must survive a trailing comment.
+/// They route through the wrapper even with a comment (see the
+/// `Literal` arm in `mr_process_segment`); every other literal segment
+/// with a comment keeps the nested-subshell form.
+const STATEFUL_MULTI_REDIR_BUILTINS: &[&str] = &[
+    "cd",
+    "export",
+    "unset",
+    "exit",
+    "set",
+    "shopt",
+    "source",
+    ".",
+    "exec",
+    "eval",
+    "read",
+    "shift",
+    "return",
+    "break",
+    "continue",
+    "local",
+    "declare",
+    "readonly",
+    "trap",
+    "alias",
+    "unalias",
+    "pushd",
+    "popd",
+    "dirs",
+    "jobs",
+    "fg",
+    "bg",
+    "command",
+    "builtin",
+];
 
 fn mr_next_len(s: &str, i: usize) -> usize {
     s[i..]
@@ -1772,13 +1810,28 @@ fn mr_process_segment(seg: &str) -> String {
         MrFirstWord::Literal(word) if word == "fetch" => {
             mr_subshell_form(&body, &scan.redirs, scan.has_comment)
         }
-        MrFirstWord::Literal(_) => {
-            if scan.has_comment {
+        MrFirstWord::Literal(word) => {
+            if scan.has_comment
+                && STATEFUL_MULTI_REDIR_BUILTINS.contains(&word.as_str())
+            {
+                // A subshell would silently discard the state change
+                // (and convert `exit` to a continue), so stateful
+                // literals go through the wrapper even with a comment.
+                // The appended newline terminates the comment before
+                // whatever follows the segment: in the list scan a
+                // comment runs to end of line, so the following
+                // separator can only be a newline or the end of the
+                // enclosing group/input, and text the comment swallowed
+                // stays on the comment line.
+                let mut s = mr_wrapper_segment(&body, &scan.redirs);
+                s.push('\n');
+                s
+            } else if scan.has_comment {
                 // A trailing comment would swallow the rest of a wrapper
-                // segment (including the separator after it), so literal
-                // segments with a comment keep the nested-subshell form,
-                // whose newline-before-paren branch terminates the
-                // comment correctly.
+                // segment (including the separator after it), so other
+                // literal segments with a comment keep the
+                // nested-subshell form, whose newline-before-paren
+                // branch terminates the comment correctly.
                 mr_subshell_form(&body, &scan.redirs, scan.has_comment)
             } else {
                 mr_wrapper_segment(&body, &scan.redirs)

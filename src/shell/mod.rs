@@ -3173,6 +3173,10 @@ mod tests {
             "((echo hi     # note\n) 2>err.txt\n) >o.txt"
         );
         assert_eq!(
+            mr("cd sub >o.txt 2>e.txt # c"),
+            "__fastsh_multiredir 1 o o.txt 2 o e.txt -- cd sub     # c\n"
+        );
+        assert_eq!(
             mr("cd sub >out.txt 2>err.txt"),
             "__fastsh_multiredir 1 o out.txt 2 o err.txt -- cd sub"
         );
@@ -3464,6 +3468,43 @@ mod tests {
         assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
         assert_eq!(fs::read_to_string(base.join("o.txt")).unwrap(), "hi\n");
         assert!(!base.join("fake").exists());
+
+        // Stateful literals with a trailing comment go through the
+        // wrapper (with an appended newline), so their state persists
+        // instead of being discarded by a subshell.
+        fs::create_dir_all(base.join("sub")).unwrap();
+        let r = run_command(
+            "cd sub >o.txt 2>e.txt # c\npwd",
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(r.stdout.contains("sub"), "stdout: {}", r.stdout);
+        assert!(base.join("o.txt").is_file());
+        assert!(base.join("e.txt").is_file());
+
+        let r = run_command(
+            "export MRX=hi >o.txt 2>e.txt # c\necho $MRX",
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(r.stdout, "hi\n", "stdout: {}", r.stdout);
+
+        let r = run_command(
+            "exit 3 >o.txt 2>e.txt # c\necho SHOULDNOTRUN",
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 3, "stderr: {}", r.stderr);
+        assert!(!r.stdout.contains("SHOULDNOTRUN"), "stdout: {}", r.stdout);
+        assert!(base.join("o.txt").is_file());
 
         workspace_cache::global().unwatch_root(&base_clean);
         let _ = fs::remove_dir_all(&base);
