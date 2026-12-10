@@ -4644,4 +4644,54 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn unquoted_escaped_apostrophe_and_tab_work_across_contexts() {
+        // Exact Issue #79 repro: `'a'\''b'` -> exact bytes `61 27 62` (`a'b`)
+        let r1 = run_command("printf '%s' 'a'\\''b'", None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r1.exit_code, 0, "stderr={}", r1.stderr);
+        assert_eq!(r1.stdout.as_bytes(), &[0x61, 0x27, 0x62]);
+
+        // Control spelling `'a'"'"'b'` produces identical bytes
+        let r_ctrl = run_command("printf '%s' 'a'\"'\"'b'", None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_ctrl.exit_code, 0);
+        assert_eq!(r_ctrl.stdout.as_bytes(), &[0x61, 0x27, 0x62]);
+
+        // Standalone, consecutive, mid-word, and wrapped unquoted `\'`
+        let cases = [
+            ("printf '%s' \\'", "'"),
+            ("printf '%s' it\\'s", "it's"),
+            ("printf '%s' \\'hello\\'", "'hello'"),
+            ("printf '%s' 'a'\\'\\''b'", "a''b"),
+            ("printf '%s' ''\\'''", "'"),
+            // Nested inside command substitution (unquoted and double-quoted)
+            ("printf '%s' $(printf '%s' 'a'\\''b')", "a'b"),
+            ("printf '%s' \"$(printf '%s' 'a'\\''b')\"", "a'b"),
+            // Inside parameter expansion fallback
+            ("printf '%s' ${FASTSH_UNSET_79:-'a'\\''b'}", "a'b"),
+            // Inside sed single-quoted script
+            ("printf \"it's\\n\" | sed 's/'\\''/_/g'", "it_s\n"),
+            // Backslash-tab outside quotes
+            ("printf '%s' a\\\tb", "a\tb"),
+            // Double-quoted `\'` retains its backslash per POSIX §2.2.3 (fixing deno_task_shell's inverted mode check)
+            ("printf '%s' \"a\\'b\"", "a\\'b"),
+            ("printf '%s' \"a\\\\'b\"", "a\\'b"),
+        ];
+        for (cmd, expected) in cases {
+            let res = run_command(cmd, None, Some(5_000)).await.unwrap();
+            assert_eq!(res.exit_code, 0, "cmd={cmd:?} stderr={}", res.stderr);
+            assert_eq!(res.stdout, expected, "cmd={cmd:?}");
+        }
+
+        // `\\'` (two backslashes before a single-quoted string) must NOT turn the opening quote into `\'`
+        let r_dbl_bs = run_command("printf '%s' \\\\'hi'", None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_dbl_bs.exit_code, 0, "stderr={}", r_dbl_bs.stderr);
+        assert!(r_dbl_bs.stdout.ends_with("hi"), "stdout={:?}", r_dbl_bs.stdout);
+    }
 }

@@ -713,8 +713,14 @@ pub fn preprocess_command(cmd: &str) -> String {
 
                 if cur == b'\\' && i + 1 < bytes.len() {
                     let next_ch = cmd[i + 1..].chars().next().unwrap();
-                    out.push('\\');
-                    out.push(next_ch);
+                    if next_ch == '\'' {
+                        // `deno_task_shell` 0.33 mistakenly treats `\'` as an escape inside double
+                        // quotes instead of unquoted mode; emitting `\\'` preserves POSIX `\'`.
+                        out.push_str("\\\\'");
+                    } else {
+                        out.push('\\');
+                        out.push(next_ch);
+                    }
                     i += 1 + next_ch.len_utf8();
                     continue;
                 }
@@ -786,8 +792,18 @@ pub fn preprocess_command(cmd: &str) -> String {
         // Escaped character outside quotes (`\;`, `\"`, `\'`, `\\`, `\ `, etc.)
         if b == b'\\' && i + 1 < bytes.len() {
             let next_ch = cmd[i + 1..].chars().next().unwrap();
-            out.push('\\');
-            out.push(next_ch);
+            if next_ch == '\'' {
+                // `deno_task_shell` 0.33 only handles `\'` inside double quotes, rejecting POSIX
+                // unquoted `\'` (e.g. `'a'\''b'`). Rewriting unquoted `\'` to `"'"` produces the
+                // exact literal apostrophe byte without expansion, globbing, or word splitting.
+                out.push_str("\"'\"");
+            } else if next_ch == '\t' {
+                // `deno_task_shell` only allows `\ ` (ASCII space), not `\<tab>` outside quotes.
+                out.push_str("\"\t\"");
+            } else {
+                out.push('\\');
+                out.push(next_ch);
+            }
             i += 1 + next_ch.len_utf8();
             continue;
         }
