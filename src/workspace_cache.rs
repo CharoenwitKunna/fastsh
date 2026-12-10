@@ -975,9 +975,14 @@ impl WorkspaceCache {
     ///    epochs before the exit cannot re-insert watched-tagged bytes read
     ///    before the bump.
     /// 2. Wait (bounded) for covering watchers to apply their pending
-    ///    batches: exit early when every watcher's `settled_seq` advances, or
-    ///    when both epoch counters stay stable for a short quiescence window
-    ///    (external made no detectable writes). Worst case is the deadline.
+    ///    batches: exit only when both epoch counters stay stable for a
+    ///    short quiescence window (no batch landed recently), or at the
+    ///    deadline. There is deliberately no early exit on the first settled
+    ///    batch: a burst writer can leave later batches queued in the watcher
+    ///    buffer, and watched hits serve bytes without a stat check, so
+    ///    leaving early could serve stale entries until the next batch lands.
+    ///    Each landed batch resets the quiescence timer. A no-op external
+    ///    produces no batches, so it pays only the quiescence window.
     ///
     /// Events the OS posts after the quiescence window are covered by the
     /// same watcher latency the watched fast path already accepts for edits
@@ -1007,10 +1012,6 @@ impl WorkspaceCache {
         if settle_watchers.is_empty() {
             return;
         }
-        let settled_at_exit: Vec<u64> = settle_watchers
-            .iter()
-            .map(|dw| dw.settled_seq.load(Ordering::Acquire))
-            .collect();
         let snapshot = |watchers: &[Arc<DirWatcher>]| -> Vec<(u64, u64)> {
             watchers
                 .iter()
@@ -1026,13 +1027,6 @@ impl WorkspaceCache {
         let mut last_seen = snapshot(&settle_watchers);
         let mut stable_since = Instant::now();
         loop {
-            if settle_watchers
-                .iter()
-                .zip(&settled_at_exit)
-                .all(|(dw, t0)| dw.settled_seq.load(Ordering::Acquire) != *t0)
-            {
-                break;
-            }
             let cur = snapshot(&settle_watchers);
             let now = Instant::now();
             if cur != last_seen {
@@ -1250,6 +1244,16 @@ impl WorkspaceCache {
             built_at: Instant::now(),
         });
         let mut trees = self.trees.map.write();
+        // Defense in depth: never replace a complete tree with an empty one
+        // under the same key. A genuine empty-directory record still inserts
+        // when no complete record exists.
+        if rec.entries.is_empty() {
+            if let Some(existing) = trees.get(&key) {
+                if !existing.entries.is_empty() {
+                    return;
+                }
+            }
+        }
         if trees.len() >= 24 && !trees.contains_key(&key) {
             trees.clear();
         }

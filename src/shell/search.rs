@@ -535,8 +535,13 @@ impl WorkspaceWalk {
                 let mut seen: HashSet<PathBuf> = HashSet::new();
                 let mut merged: Vec<(&CachedFileEntry, usize)> = Vec::new();
                 let mut skipped_total = 0usize;
+                let mut counted_roots: HashSet<PathBuf> = HashSet::new();
                 for (idx, tree) in trees.iter().enumerate() {
-                    skipped_total += tree.skipped_ignored;
+                    // Duplicate roots resolve to the same tree; count its
+                    // skipped entries only once.
+                    if counted_roots.insert(tree.root.clone()) {
+                        skipped_total += tree.skipped_ignored;
+                    }
                     for e in tree.entries.iter() {
                         if seen.insert(e.abs_path.clone()) {
                             merged.push((e, idx));
@@ -641,15 +646,52 @@ impl WorkspaceWalk {
             } else {
                 None
             };
+        // Canonical-dedupe roots for cache bookkeeping. Callers usually pass
+        // canonicalized dir roots already, but duplicates (A A) and junction
+        // spellings (L -> A) can still arrive. The first spelling wins and
+        // keeps walk/output semantics; the deduped list only drives watcher
+        // tickets and post-walk bucketing below.
+        let (deduped_roots, roots_prefix_related) = {
+            let mut seen_keys: HashSet<String> = HashSet::new();
+            let mut roots_out: Vec<PathBuf> = Vec::with_capacity(cfg.roots.len());
+            let mut canon_roots: Vec<PathBuf> = Vec::with_capacity(cfg.roots.len());
+            for r in cfg.roots.iter() {
+                let canon = canonicalize_clean(r).unwrap_or_else(|_| r.clone());
+                let key = canon
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+                    .trim_end_matches('\\')
+                    .to_string();
+                if seen_keys.insert(key) {
+                    roots_out.push(r.clone());
+                    canon_roots.push(canon);
+                }
+            }
+            let prefix_related = (0..canon_roots.len()).any(|i| {
+                (i + 1..canon_roots.len()).any(|j| {
+                    canon_roots[i].starts_with(&canon_roots[j])
+                        || canon_roots[j].starts_with(&canon_roots[i])
+                })
+            });
+            (roots_out, prefix_related)
+        };
         // Multi-root cold walks record one tree per root (bucketed after the
-        // walk) so later multi-root calls can take the merged hot path.
+        // walk) so later multi-root calls can take the merged hot path. This
+        // is only safe for disjoint roots: bucketing an entry to exactly one
+        // root would leave an ancestor root's tree missing descendant-root
+        // files (and duplicate roots an empty tree), poisoning later
+        // single-root hits from those incomplete records. Overlapping walks
+        // therefore skip recording entirely; their output is unaffected
+        // (dedup_paths below), and complete trees recorded by single-root
+        // calls still serve the hot merge path.
         let multi_tickets: Vec<(PathBuf, Arc<DirWatcher>, u64)> = if cache_active
             && cache_filters_ok
-            && cfg.roots.len() > 1
-            && cfg.roots.iter().all(|r| r.is_dir())
+            && deduped_roots.len() > 1
+            && !roots_prefix_related
+            && deduped_roots.iter().all(|r| r.is_dir())
             && ov.is_none()
         {
-            cfg.roots
+            deduped_roots
                 .iter()
                 .filter_map(|r| {
                     cache
@@ -660,7 +702,8 @@ impl WorkspaceWalk {
         } else {
             Vec::new()
         };
-        let record_tree_multi = !multi_tickets.is_empty() && multi_tickets.len() == cfg.roots.len();
+        let record_tree_multi =
+            !multi_tickets.is_empty() && multi_tickets.len() == deduped_roots.len();
         let (reset_epoch_before, mutation_seq_before) = walk_ticket
             .as_ref()
             .map(|(dw, _)| dw.snapshot_epochs())
@@ -1007,20 +1050,21 @@ impl WorkspaceWalk {
             }
         }
         if record_tree_multi && errs.is_empty() && !aborted {
-            // Bucket collected entries by longest matching root, rewriting
-            // rel_path against the bucket root. Any entry that cannot be
-            // bucketed makes the whole recording incomplete, so skip it
+            // Bucket collected entries by longest matching deduped root,
+            // rewriting rel_path against the bucket root. Recording only
+            // reaches here for disjoint deduped roots. Any entry that cannot
+            // be bucketed makes the whole recording incomplete, so skip it
             // rather than caching a partial tree.
             let all_entries =
                 std::mem::take(&mut *collected_tree.lock().unwrap_or_else(|e| e.into_inner()));
-            let mut buckets: Vec<Vec<CachedFileEntry>> = vec![Vec::new(); cfg.roots.len()];
+            let mut buckets: Vec<Vec<CachedFileEntry>> = vec![Vec::new(); deduped_roots.len()];
             let mut incomplete = false;
             for mut entry in all_entries {
                 let mut best: Option<usize> = None;
-                for (idx, r) in cfg.roots.iter().enumerate() {
+                for (idx, r) in deduped_roots.iter().enumerate() {
                     if entry.abs_path.starts_with(r)
                         && best.is_none_or(|b| {
-                            r.as_os_str().len() > cfg.roots[b].as_os_str().len()
+                            r.as_os_str().len() > deduped_roots[b].as_os_str().len()
                         })
                     {
                         best = Some(idx);
@@ -1028,7 +1072,7 @@ impl WorkspaceWalk {
                 }
                 match best {
                     Some(idx) => {
-                        let root = &cfg.roots[idx];
+                        let root = &deduped_roots[idx];
                         match entry.abs_path.strip_prefix(root) {
                             Ok(rel) => {
                                 let rel_s = rel.to_string_lossy();
