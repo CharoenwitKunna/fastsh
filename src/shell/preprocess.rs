@@ -3888,60 +3888,74 @@ fn check_redirect_within_root(
     };
     match &redir.io_file {
         IoFile::Fd(_) => Ok(()),
-        IoFile::Word(w) => {
-            let Some(raw) = literal_word_text(w) else {
-                return Err(
-                    "[blocked by --root: dynamic shell redirection is not allowed under --root]"
-                        .to_string(),
-                );
-            };
-            if literal_argv_word(w).is_none() {
-                return Err(
-                    "[blocked by --root: glob shell redirection is not allowed under --root]"
-                        .to_string(),
-                );
-            }
-            if raw.is_empty() {
-                return Err(
-                    "[blocked by --root: empty shell redirection is not allowed under --root]"
-                        .to_string(),
-                );
-            }
-            if raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
-                return Ok(());
-            }
-            let p = normalize_windows_path(&raw);
-            let is_abs = p.is_absolute()
-                || matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
-            let cand = if is_abs {
-                p
-            } else if let Some(cur) = sim_cwd {
-                cur.join(p)
-            } else {
-                return Err(
-                    "[blocked by --root: relative redirection after dynamic/conditional cd is not allowed under --root]"
-                        .to_string(),
-                );
-            };
-            check_path_within_root_access(r, &cand, PathAccess::Write)?;
-
-            let p_raw = Path::new(&raw);
-            let cand_raw = if p_raw.is_absolute() {
-                p_raw.to_path_buf()
-            } else if let Some(cur) = sim_cwd {
-                cur.join(p_raw)
-            } else {
-                return Err(
-                    "[blocked by --root: relative redirection after dynamic/conditional cd is not allowed under --root]"
-                        .to_string(),
-                );
-            };
-            if cand_raw != cand {
-                check_path_within_root_access(r, &cand_raw, PathAccess::Write)?;
-            }
-            Ok(())
-        }
+        IoFile::Word(w) => check_redirect_word_within_root(w, sim_cwd, Some(r)),
     }
+}
+
+/// Root fence for one redirect target word, shared by plain redirects and
+/// by `__fastsh_multiredir` spec targets (which are plain arguments in the
+/// AST and would otherwise only get the glob arg check). Same rules and
+/// messages as the plain redirect path: literal required, glob, empty and
+/// dynamic targets rejected, relative targets resolved against `sim_cwd`.
+fn check_redirect_word_within_root(
+    w: &parser::Word,
+    sim_cwd: Option<&Path>,
+    root: Option<&Path>,
+) -> Result<(), String> {
+    let Some(r) = root else {
+        return Ok(());
+    };
+    let Some(raw) = literal_word_text(w) else {
+        return Err(
+            "[blocked by --root: dynamic shell redirection is not allowed under --root]"
+                .to_string(),
+        );
+    };
+    if literal_argv_word(w).is_none() {
+        return Err(
+            "[blocked by --root: glob shell redirection is not allowed under --root]"
+                .to_string(),
+        );
+    }
+    if raw.is_empty() {
+        return Err(
+            "[blocked by --root: empty shell redirection is not allowed under --root]"
+                .to_string(),
+        );
+    }
+    if raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
+        return Ok(());
+    }
+    let p = normalize_windows_path(&raw);
+    let is_abs = p.is_absolute()
+        || matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
+    let cand = if is_abs {
+        p
+    } else if let Some(cur) = sim_cwd {
+        cur.join(p)
+    } else {
+        return Err(
+            "[blocked by --root: relative redirection after dynamic/conditional cd is not allowed under --root]"
+                .to_string(),
+        );
+    };
+    check_path_within_root_access(r, &cand, PathAccess::Write)?;
+
+    let p_raw = Path::new(&raw);
+    let cand_raw = if p_raw.is_absolute() {
+        p_raw.to_path_buf()
+    } else if let Some(cur) = sim_cwd {
+        cur.join(p_raw)
+    } else {
+        return Err(
+            "[blocked by --root: relative redirection after dynamic/conditional cd is not allowed under --root]"
+                .to_string(),
+        );
+    };
+    if cand_raw != cand {
+        check_path_within_root_access(r, &cand_raw, PathAccess::Write)?;
+    }
+    Ok(())
 }
 
 fn expand_word_parts_for_root_glob(parts: &[WordPart]) -> Result<Vec<Vec<WordPart>>, String> {
@@ -4348,42 +4362,102 @@ fn check_export_pwd_under_root(
 /// `--root` unchecked, since plain input redirects have no runtime
 /// recheck. Dynamic or malformed inner commands clear `sim_cwd`, the
 /// same conservative answer as a plain dynamic `cd`.
+///
+/// The simulation must only run when the inner command really runs at
+/// runtime. The wrapper returns on a `u` (unsupported) spec or on an
+/// outside-root spec target before dispatching, so in those cases the
+/// cwd does not move and `sim_cwd` stays put; simulating through them
+/// would misjudge a `;`-separated follow-on relative redirect. Spec
+/// output/input targets are therefore root-checked here against the
+/// pre-inner `sim_cwd`, mirroring plain redirects, and non-producer
+/// fd/op pairings count as malformed.
 fn collect_multiredir_inner(
     info: &mut AstWalkInfo,
     root: Option<&Path>,
     args: &[parser::Word],
 ) -> Result<(), String> {
     let mut idx = 1usize;
+    // (fd, op, index into `args` of the target word) per spec triple.
+    let mut specs: Vec<(String, String, usize)> = Vec::new();
+    let mut malformed = false;
     let sep = loop {
         match args.get(idx).and_then(literal_word_text).as_deref() {
-            Some("--") => break idx,
+            Some("--") => break Some(idx),
             _ => {
-                let fd_ok = matches!(
-                    args.get(idx).and_then(literal_word_text).as_deref(),
-                    Some("0" | "1" | "2" | "12" | "9")
-                );
-                let op_ok = matches!(
-                    args.get(idx + 1).and_then(literal_word_text).as_deref(),
-                    Some("o" | "a" | "i" | "d" | "u")
-                );
-                if !fd_ok || !op_ok || args.get(idx + 2).is_none() {
-                    info.sim_cwd = None;
-                    return Ok(());
+                let fd = args.get(idx).and_then(literal_word_text);
+                let op = args.get(idx + 1).and_then(literal_word_text);
+                if matches!(fd.as_deref(), Some("0" | "1" | "2" | "12" | "9"))
+                    && matches!(op.as_deref(), Some("o" | "a" | "i" | "d" | "u"))
+                    && args.get(idx + 2).is_some()
+                {
+                    let (fd, op) = (fd.unwrap(), op.unwrap());
+                    let pairing_ok = match op.as_str() {
+                        "u" => fd == "9",
+                        "i" => fd == "0",
+                        "o" | "a" => matches!(fd.as_str(), "1" | "2" | "12"),
+                        "d" => {
+                            matches!(fd.as_str(), "1" | "2")
+                                && matches!(
+                                    literal_word_text(&args[idx + 2]).as_deref(),
+                                    Some("1" | "2")
+                                )
+                        }
+                        _ => false,
+                    };
+                    if !pairing_ok {
+                        malformed = true;
+                    }
+                    specs.push((fd, op, idx + 2));
+                    idx += 3;
+                } else {
+                    malformed = true;
+                    break None;
                 }
-                idx += 3;
             }
         }
     };
+    if let Some(r) = root {
+        for (_, op, tidx) in &specs {
+            if matches!(op.as_str(), "o" | "a" | "i") {
+                check_redirect_word_within_root(
+                    &args[*tidx],
+                    info.sim_cwd.as_deref(),
+                    Some(r),
+                )?;
+            }
+        }
+    }
+    if specs.iter().any(|(_, op, _)| op == "u") {
+        // The wrapper errors on the `u` spec before dispatching; the
+        // inner command never runs and the cwd does not move.
+        return Ok(());
+    }
+    let Some(sep) = sep else {
+        info.has_dynamic_command = true;
+        info.sim_cwd = None;
+        return Ok(());
+    };
+    if malformed {
+        info.sim_cwd = None;
+        return Ok(());
+    }
     let inner = &args[sep + 1..];
     let Some(first) = inner.first() else {
+        info.has_dynamic_command = true;
         info.sim_cwd = None;
         return Ok(());
     };
     let Some(inner_name) = literal_word_text(first) else {
+        // Dynamic inner name: it may expand to any builtin, so register
+        // the guarded builtins exactly like a plain dynamic command
+        // word does, instead of falling back to deno stock commands
+        // with no --root fence.
+        info.has_dynamic_command = true;
         info.sim_cwd = None;
         return Ok(());
     };
     if inner_name == MULTI_REDIR_INTERNAL {
+        info.has_dynamic_command = true;
         info.sim_cwd = None;
         return Ok(());
     }

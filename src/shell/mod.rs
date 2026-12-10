@@ -3324,6 +3324,7 @@ mod tests {
         let sub_clean = canonicalize_clean(&sub).unwrap();
         let base_s = base_clean.to_string_lossy().into_owned();
         let sub_s = sub_clean.to_string_lossy().into_owned();
+        let root_s = root_clean.to_string_lossy().into_owned();
 
         // A wrapped `cd ..` must move the simulated cwd too, or the
         // following input redirect would be judged against the pre-cd
@@ -3394,6 +3395,72 @@ mod tests {
         );
         assert!(base.join("o1.txt").is_file());
         assert!(base.join("e1.txt").is_file());
+
+        // The wrapper errors on a `u` spec before dispatching, so the
+        // inner `cd` never runs: the follow-on relative redirect must be
+        // judged against the unchanged cwd and blocked.
+        let r = run_command_with_root(
+            "cd sub 2>&- >out.txt; cat <../secret.txt",
+            Some(&root_s),
+            None,
+            Some(&root_clean),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(
+            r.stderr.contains("[blocked by --root"),
+            "stderr: {}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("TOPSECRET"), "stdout: {}", r.stdout);
+
+        // An outside-root spec target blocks the wrapped command before
+        // its inner `cd`, so the cwd does not move either. The escape
+        // file must not be created outside the root.
+        let r = run_command_with_root(
+            "cd sub >../escape.txt 2>err.txt; cat <../secret.txt",
+            Some(&root_s),
+            None,
+            Some(&root_clean),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(
+            r.stderr.contains("[blocked by --root"),
+            "stderr: {}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("TOPSECRET"), "stdout: {}", r.stdout);
+        assert!(!base.join("escape.txt").exists());
+
+        // A dynamic inner name registers the guarded builtins, so a
+        // `$c` expanding to `cat` goes through the fenced CatCommand
+        // instead of the deno stock command.
+        let r = run_command_with_root(
+            "c=cat; $c ../secret.txt >o1.txt 2>e1.txt",
+            Some(&root_s),
+            None,
+            Some(&root_clean),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(!r.stdout.contains("TOPSECRET"), "stdout: {}", r.stdout);
+        let o1 = fs::read_to_string(root_dir.join("o1.txt")).unwrap_or_default();
+        assert!(!o1.contains("TOPSECRET"), "o1.txt: {o1}");
+
+        // Same class for `cd`: the guarded cd refuses to leave the root.
+        let r = run_command_with_root(
+            "c=cd; $c .. >o1.txt 2>e1.txt; pwd",
+            Some(&root_s),
+            None,
+            Some(&root_clean),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.stdout.trim(), root_s, "stdout: {}", r.stdout);
 
         // Dynamic name resolving to a builtin external and to an unknown
         // command through the wrapper.
