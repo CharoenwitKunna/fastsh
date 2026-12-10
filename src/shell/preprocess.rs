@@ -835,23 +835,26 @@ pub fn preprocess_command(cmd: &str) -> String {
 // `<in >out 2>&1`. To support them without forking the parser, this pass
 // runs on the preprocessed text before `parser::parse`:
 //
-// - A simple command with two or more redirects is rewritten as nested
-//   subshells, one redirect per level, in reverse order:
-//   `cmd >out 2>&1` becomes `(cmd 2>&1) >out` and `cmd 2>&1 >out` becomes
-//   `(cmd >out) 2>&1`. Deno applies the outer redirect first and the inner
-//   ones after, which is exactly the left-to-right fd order of the original
-//   text, so `2>&1` before `>out` correctly leaves stderr on the terminal.
-//   The innermost command keeps the existing single-redirect machinery
-//   (WordExec bash evaluation, root fence, cache invalidation), and every
-//   outer redirect is seen by the AST root walk like any subshell redirect.
-// - Commands whose first word changes shell state (`cd`, `export`, `exit`,
-//   assignments-only, ...) must not run in a subshell, where deno would
-//   discard the state change. A dynamic command name (`$cmd ...`) takes
-//   the same path, since it may expand to `cd` and the single-redirect
-//   form already persists such state changes via DynExec. Those use
-//   `__fastsh_multiredir` instead: the
-//   redirects become small literal spec triples in front of `--`, and the
-//   command itself runs in the current state with redirected streams.
+// - A simple command with two or more redirects is rewritten to the
+//   `__fastsh_multiredir` internal command: the redirects become small
+//   literal spec triples in front of `--`, and the command runs in the
+//   current state with redirected streams. The wrapper applies the
+//   specs in order to cloned stream handles, which is the same
+//   left-to-right fd semantics the nested-subshell form produced
+//   outer-first (`2>&1` before `>out` keeps stderr on the terminal),
+//   without the extra subshell layer (extra pipe, reader thread and
+//   AST walks in deno's command-substitution path). Running in-state
+//   also means state-changing builtins (`cd`, `export`, `exit`, ...)
+//   and dynamic names (`$cmd ...`, which may expand to `cd`) keep
+//   their effects, like the single-redirect DynExec form. The walk
+//   root-checks and records every spec target (see
+//   `collect_multiredir_inner`), like a plain redirect.
+// - Two shapes keep the nested-subshell rewrite (one redirect per
+//   level, reverse order): subshell bodies, whose flat wrapper argv
+//   cannot represent a group, and a literal `fetch`, whose AST-walk
+//   pipe detection keys on the literal first word in
+//   `collect_pipeline_inner`; hiding it behind the wrapper would
+//   change piped versus unpiped handling.
 // - Redirect forms fastsh does not support (`2>&-`, fds above 2, `<&n`,
 //   `>&file`, `<>`) are routed to the same internal command, which reports
 //   the unsupported form and returns before running anything, instead of
@@ -863,38 +866,6 @@ pub fn preprocess_command(cmd: &str) -> String {
 // heredoc operator bail out of the whole pass for the same reason.
 
 const MAX_MULTI_REDIRECTS: usize = 8;
-
-const STATEFUL_MULTI_REDIR_BUILTINS: &[&str] = &[
-    "cd",
-    "export",
-    "unset",
-    "exit",
-    "set",
-    "shopt",
-    "source",
-    ".",
-    "exec",
-    "eval",
-    "read",
-    "shift",
-    "return",
-    "break",
-    "continue",
-    "local",
-    "declare",
-    "readonly",
-    "trap",
-    "alias",
-    "unalias",
-    "pushd",
-    "popd",
-    "dirs",
-    "jobs",
-    "fg",
-    "bg",
-    "command",
-    "builtin",
-];
 
 fn mr_next_len(s: &str, i: usize) -> usize {
     s[i..]
@@ -1733,6 +1704,22 @@ fn mr_wrapper_segment(body: &str, redirs: &[MultiRedir]) -> String {
     out
 }
 
+/// Nested-subshell rewrite retained for the shapes the wrapper cannot
+/// represent or would change: one redirect per level, reverse order, so
+/// deno's outer-first application matches the original left-to-right
+/// fd order.
+fn mr_subshell_form(body: &str, redirs: &[MultiRedir], has_comment: bool) -> String {
+    let mut result = body.trim().to_string();
+    for r in redirs.iter().rev() {
+        result = if has_comment {
+            format!("({result}\n) {}", r.canonical)
+        } else {
+            format!("({result}) {}", r.canonical)
+        };
+    }
+    result
+}
+
 fn mr_process_segment(seg: &str) -> String {
     let Some(scan) = mr_scan_segment(seg) else {
         return seg.to_string();
@@ -1761,11 +1748,13 @@ fn mr_process_segment(seg: &str) -> String {
     let (_, first) = mr_prefix_walk(&body);
     match first {
         MrFirstWord::None => seg.to_string(),
-        // A dynamic command name may expand to a stateful builtin such as
-        // `cd`. The single-redirect form runs it through DynExec in the
-        // current state, so the multi-redirect form goes through the
-        // wrapper too instead of silently discarding the state change in
-        // a subshell. Subshell bodies keep the nested rewrite.
+        // Dynamic names may expand to a stateful builtin, and literal
+        // simple commands dispatch identically in-state through the
+        // wrapper (same resolve_custom_command path as DynExec and
+        // WordExec), with specs applied left-to-right. Proven
+        // equivalent for env prefixes (no leak past the command),
+        // pipeline stages, negation, background items, and fd dup
+        // ordering; see the equivalence tests.
         MrFirstWord::Dynamic => {
             if scan.has_comment {
                 seg.to_string()
@@ -1773,26 +1762,23 @@ fn mr_process_segment(seg: &str) -> String {
                 mr_wrapper_segment(&body, &scan.redirs)
             }
         }
-        MrFirstWord::Literal(word)
-            if STATEFUL_MULTI_REDIR_BUILTINS.contains(&word.as_str()) =>
-        {
+        // Divergence kept on the subshell path: the AST walk's fetch
+        // pipe detection (`collect_pipeline_inner`) keys on the literal
+        // first word, so hiding `fetch` behind the wrapper would change
+        // piped versus unpiped handling.
+        MrFirstWord::Literal(word) if word == "fetch" => {
+            mr_subshell_form(&body, &scan.redirs, scan.has_comment)
+        }
+        MrFirstWord::Literal(_) => {
             if scan.has_comment {
                 seg.to_string()
             } else {
                 mr_wrapper_segment(&body, &scan.redirs)
             }
         }
-        _ => {
-            let mut result = body.trim().to_string();
-            for r in scan.redirs.iter().rev() {
-                result = if scan.has_comment {
-                    format!("({result}\n) {}", r.canonical)
-                } else {
-                    format!("({result}) {}", r.canonical)
-                };
-            }
-            result
-        }
+        // Subshell bodies keep the nested rewrite: flat wrapper argv
+        // cannot represent a subshell group as the inner command.
+        MrFirstWord::Subshell => mr_subshell_form(&body, &scan.redirs, scan.has_comment),
     }
 }
 
@@ -4353,6 +4339,36 @@ fn check_export_pwd_under_root(
     Ok(())
 }
 
+/// Records one wrapper output spec target for workspace-cache
+/// invalidation, mirroring `record_output_redirect` for plain
+/// redirects: literal targets resolve against the pre-inner simulated
+/// cwd, anything else falls back to whole-tree invalidation. The
+/// wrapper also invalidates at runtime; this keeps the walk-level
+/// pre/post eviction identical to the plain redirect path.
+fn record_multiredir_target(info: &mut AstWalkInfo, op: &str, word: &parser::Word) {
+    if !matches!(op, "o" | "a") {
+        return;
+    }
+    if let Some(raw) = literal_argv_word(word) {
+        if raw.is_empty() || raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
+            return;
+        }
+        let p = normalize_windows_path(&raw);
+        let has_prefix = matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
+        if has_prefix && !p.has_root() {
+            info.has_dynamic_output_redirect = true;
+        } else if p.is_absolute() || has_prefix {
+            info.output_redirects.push(p);
+        } else if let Some(ref cur) = info.sim_cwd {
+            info.output_redirects.push(resolve_arg_path(cur, &raw));
+        } else {
+            info.has_dynamic_output_redirect = true;
+        }
+    } else {
+        info.has_dynamic_output_redirect = true;
+    }
+}
+
 /// The `__fastsh_multiredir` wrapper hides the real command behind spec
 /// triples and a `--` separator. The AST walk still needs the inner
 /// command's effect on `sim_cwd` (and its builtin bookkeeping), or a
@@ -4471,6 +4487,9 @@ fn collect_multiredir_inner(
                 )?;
             }
         }
+    }
+    for (_, op, tidx) in &specs {
+        record_multiredir_target(info, op, &args[*tidx]);
     }
     if specs.iter().any(|(_, op, _)| op == "u") {
         // The wrapper errors on the `u` spec before dispatching; the

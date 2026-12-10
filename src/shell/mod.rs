@@ -3136,27 +3136,37 @@ mod tests {
     #[test]
     fn multiple_redirects_rewrite_shapes() {
         use super::preprocess::preprocess_multiple_redirects as mr;
-        assert_eq!(mr("echo hi >out.txt 2>&1"), "((echo hi) 2>&1) >out.txt");
-        assert_eq!(mr("echo hi 2>&1 >out.txt"), "((echo hi) >out.txt) 2>&1");
+        assert_eq!(
+            mr("echo hi >out.txt 2>&1"),
+            "__fastsh_multiredir 1 o out.txt 2 d 1 -- echo hi"
+        );
+        assert_eq!(
+            mr("echo hi 2>&1 >out.txt"),
+            "__fastsh_multiredir 2 d 1 1 o out.txt -- echo hi"
+        );
         assert_eq!(
             mr("echo hi >out.txt 2>err.txt"),
-            "((echo hi) 2>err.txt) >out.txt"
+            "__fastsh_multiredir 1 o out.txt 2 o err.txt -- echo hi"
         );
         assert_eq!(
             mr("echo hi 2>err.txt >out.txt"),
-            "((echo hi) >out.txt) 2>err.txt"
+            "__fastsh_multiredir 2 o err.txt 1 o out.txt -- echo hi"
         );
         assert_eq!(
             mr("echo hi <in.txt >out.txt 2>&1"),
-            "(((echo hi) 2>&1) >out.txt) <in.txt"
+            "__fastsh_multiredir 0 i in.txt 1 o out.txt 2 d 1 -- echo hi"
         );
         assert_eq!(
             mr("echo hi >out.txt 2>&1 | cat"),
-            "((echo hi) 2>&1) >out.txt| cat"
+            "__fastsh_multiredir 1 o out.txt 2 d 1 -- echo hi| cat"
         );
         assert_eq!(
             mr(r#"echo "a > b" >out.txt 2>&1"#),
-            r#"((echo "a > b") 2>&1) >out.txt"#
+            r#"__fastsh_multiredir 1 o out.txt 2 d 1 -- echo "a > b""#
+        );
+        assert_eq!(
+            mr("fetch --help >out.txt 2>err.txt"),
+            "((fetch --help) 2>err.txt) >out.txt"
         );
         assert_eq!(
             mr("cd sub >out.txt 2>err.txt"),
@@ -3189,7 +3199,7 @@ mod tests {
         assert_eq!(mr("cat <<EOF >out.txt"), "cat <<EOF >out.txt");
         assert_eq!(
             mr("echo $(echo hi >out.txt 2>&1)"),
-            "echo $( ((echo hi) 2>&1) >out.txt)"
+            "echo $(__fastsh_multiredir 1 o out.txt 2 d 1 -- echo hi)"
         );
     }
 
@@ -3312,6 +3322,93 @@ mod tests {
             fs::read_to_string(base.join("out.txt")).unwrap(),
             "hi\n"
         );
+
+        workspace_cache::global().unwatch_root(&base_clean);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn multiple_redirects_wrapper_equivalence() {
+        let base = std::env::temp_dir()
+            .join(format!("fastsh_multi_redir_equiv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let base_clean = canonicalize_clean(&base).unwrap();
+        let cwd_s = base_clean.to_string_lossy().into_owned();
+        let both = r#"cmd /c "echo OUTLINE & echo ERRLINE 1>&2""#;
+
+        // Env prefix applies to the command only and does not leak.
+        let r = run_command(
+            "FOO=mrval echo hi >o.txt 2>e.txt; echo \"after=[$FOO]\"",
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(r.stdout.contains("after=[]"), "stdout: {}", r.stdout);
+        assert_eq!(fs::read_to_string(base.join("o.txt")).unwrap(), "hi\n");
+
+        // Pipeline stage position (second stage and first stage).
+        let r = run_command("echo x | cat >o.txt 2>e.txt", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(fs::read_to_string(base.join("o.txt")).unwrap(), "x\n");
+
+        // Dup of stdout onto stderr after the fact: stdout goes to the
+        // current stderr (the terminal), so both lines land on the
+        // captured stderr and the file stays empty.
+        let r = run_command(&format!("{both} >o.txt 1>&2"), Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(r.stderr.contains("OUTLINE"), "stderr: {}", r.stderr);
+        assert!(r.stderr.contains("ERRLINE"), "stderr: {}", r.stderr);
+        assert!(!r.stdout.contains("OUTLINE"), "stdout: {}", r.stdout);
+        let o = fs::read_to_string(base.join("o.txt")).unwrap();
+        assert_eq!(o, "", "o: {o}");
+
+        // `&>both` combined with a later stdout redirect.
+        let r = run_command(&format!("{both} &>both.txt >o.txt"), Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        let o = fs::read_to_string(base.join("o.txt")).unwrap();
+        let b = fs::read_to_string(base.join("both.txt")).unwrap();
+        assert!(o.contains("OUTLINE") && !o.contains("ERRLINE"), "o: {o}");
+        assert!(b.contains("ERRLINE"), "both: {b}");
+
+        // Builtins without a deno factory still dispatch in-state.
+        let r = run_command("true >o.txt 2>e.txt && echo true-ok", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(r.stdout.contains("true-ok"), "stdout: {}", r.stdout);
+
+        let r = run_command("pwd >o.txt 2>e.txt", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(
+            fs::read_to_string(base.join("o.txt"))
+                .unwrap()
+                .contains("fastsh_multi_redir_equiv"),
+            "pwd output missing"
+        );
+
+        // Background item with multiple redirects still completes.
+        let r = run_command(
+            "echo bghi >o.txt 2>e.txt & echo fg",
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(!r.timed_out);
+        assert!(r.stdout.contains("fg"), "stdout: {}", r.stdout);
+        assert_eq!(fs::read_to_string(base.join("o.txt")).unwrap(), "bghi\n");
 
         workspace_cache::global().unwatch_root(&base_clean);
         let _ = fs::remove_dir_all(&base);
