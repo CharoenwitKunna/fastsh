@@ -3133,6 +3133,174 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn multiple_redirects_rewrite_shapes() {
+        use super::preprocess::preprocess_multiple_redirects as mr;
+        assert_eq!(mr("echo hi >out.txt 2>&1"), "((echo hi) 2>&1) >out.txt");
+        assert_eq!(mr("echo hi 2>&1 >out.txt"), "((echo hi) >out.txt) 2>&1");
+        assert_eq!(
+            mr("echo hi >out.txt 2>err.txt"),
+            "((echo hi) 2>err.txt) >out.txt"
+        );
+        assert_eq!(
+            mr("echo hi 2>err.txt >out.txt"),
+            "((echo hi) >out.txt) 2>err.txt"
+        );
+        assert_eq!(
+            mr("echo hi <in.txt >out.txt 2>&1"),
+            "(((echo hi) 2>&1) >out.txt) <in.txt"
+        );
+        assert_eq!(
+            mr("echo hi >out.txt 2>&1 | cat"),
+            "((echo hi) 2>&1) >out.txt| cat"
+        );
+        assert_eq!(
+            mr(r#"echo "a > b" >out.txt 2>&1"#),
+            r#"((echo "a > b") 2>&1) >out.txt"#
+        );
+        assert_eq!(
+            mr("cd sub >out.txt 2>err.txt"),
+            "__fastsh_multiredir 1 o out.txt 2 o err.txt -- cd sub"
+        );
+        assert!(
+            mr("echo hi 2>&- >out.txt").contains("__fastsh_multiredir 9 u '2>&-'"),
+            "{}",
+            mr("echo hi 2>&- >out.txt")
+        );
+        assert_eq!(mr("echo hi >out.txt"), "echo hi >out.txt");
+        assert_eq!(mr("echo hi 2>&1"), "echo hi 2>&1");
+        assert_eq!(mr("echo hi"), "echo hi");
+        assert_eq!(mr("cat <<EOF >out.txt"), "cat <<EOF >out.txt");
+        assert_eq!(
+            mr("echo $(echo hi >out.txt 2>&1)"),
+            "echo $( ((echo hi) 2>&1) >out.txt)"
+        );
+    }
+
+    #[tokio::test]
+    async fn multiple_redirects_route_both_streams() {
+        let base = std::env::temp_dir().join(format!("fastsh_multi_redir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        fs::write(base.join("in.txt"), "INLINE\n").unwrap();
+        let base_clean = canonicalize_clean(&base).unwrap();
+        let cwd_s = base_clean.to_string_lossy().into_owned();
+        let both = r#"cmd /c "echo OUTLINE & echo ERRLINE 1>&2""#;
+
+        // `>out 2>&1`: both streams land in the same file.
+        let r = run_command(&format!("{both} >out.txt 2>&1"), Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(!r.timed_out);
+        let combined = fs::read_to_string(base.join("out.txt")).unwrap();
+        assert!(
+            combined.contains("OUTLINE") && combined.contains("ERRLINE"),
+            "combined file: {combined}"
+        );
+
+        // Split files, in both orders.
+        for cmd in [
+            format!("{both} >out.txt 2>err.txt"),
+            format!("{both} 2>err.txt >out.txt"),
+        ] {
+            let r = run_command(&cmd, Some(&cwd_s), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd} stderr: {}", r.stderr);
+            assert!(!r.timed_out, "{cmd}");
+            let out = fs::read_to_string(base.join("out.txt")).unwrap();
+            let err = fs::read_to_string(base.join("err.txt")).unwrap();
+            assert!(out.contains("OUTLINE") && !out.contains("ERRLINE"), "{cmd} out: {out}");
+            assert!(err.contains("ERRLINE") && !err.contains("OUTLINE"), "{cmd} err: {err}");
+        }
+
+        // Append keeps prior content and still combines both streams.
+        fs::write(base.join("out.txt"), "PRE\n").unwrap();
+        let r = run_command(&format!("{both} >>out.txt 2>&1"), Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        let appended = fs::read_to_string(base.join("out.txt")).unwrap();
+        assert!(appended.starts_with("PRE\n"), "appended: {appended}");
+        assert!(
+            appended.contains("OUTLINE") && appended.contains("ERRLINE"),
+            "appended: {appended}"
+        );
+
+        // `2>&1 >out`: stderr keeps the original stdout, stdout goes to file.
+        let r = run_command(&format!("{both} 2>&1 >out.txt"), Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(r.stdout.contains("ERRLINE"), "stdout: {}", r.stdout);
+        assert!(!r.stdout.contains("OUTLINE"), "stdout: {}", r.stdout);
+        let out = fs::read_to_string(base.join("out.txt")).unwrap();
+        assert!(out.contains("OUTLINE") && !out.contains("ERRLINE"), "out: {out}");
+
+        // Input redirect combined with output redirects.
+        let r = run_command("cat <in.txt >out.txt 2>&1", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(!r.timed_out);
+        let out = fs::read_to_string(base.join("out.txt")).unwrap();
+        assert!(out.contains("INLINE"), "out: {out}");
+
+        // A stateful builtin keeps its effect with multiple redirects.
+        let r = run_command(
+            "cd sub >cdout.txt 2>cderr.txt && pwd",
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(r.stdout.contains("sub"), "stdout: {}", r.stdout);
+        assert!(base.join("cdout.txt").is_file());
+        assert!(base.join("cderr.txt").is_file());
+
+        // Unsupported form: clear fastsh error, command does not run.
+        let _ = fs::remove_file(base.join("out.txt"));
+        let r = run_command("echo SHOULDNOT >out.txt 2>&-", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 1, "stderr: {}", r.stderr);
+        assert!(!r.timed_out);
+        assert!(
+            r.stderr.contains("unsupported redirection"),
+            "stderr: {}",
+            r.stderr
+        );
+        assert!(!base.join("out.txt").exists());
+
+        // --root fence applies to every redirect target.
+        let r = run_command_with_root(
+            "echo hi >../escape_mr.txt 2>&1",
+            Some(&cwd_s),
+            None,
+            Some(&base_clean),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0);
+        assert!(r.stderr.contains("[blocked by --root"), "stderr: {}", r.stderr);
+        let r = run_command_with_root(
+            "echo hi >out.txt 2>&1",
+            Some(&cwd_s),
+            None,
+            Some(&base_clean),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(
+            fs::read_to_string(base.join("out.txt")).unwrap(),
+            "hi\n"
+        );
+
+        workspace_cache::global().unwatch_root(&base_clean);
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn external_mutating_command_invalidates_cached_file_for_subsequent_rg() {
         let base = std::env::temp_dir().join(format!("fastsh_m8_ext_inv_{}", std::process::id()));

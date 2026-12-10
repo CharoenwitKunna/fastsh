@@ -51,11 +51,12 @@ use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, find_arith_close,
     find_cmd_subst_close, find_param_close, is_param_subst_list, literal_simple_command,
     literal_word_text, param_glob_strip, parse_param_spec, preprocess_arithmetic,
-    preprocess_command, preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words,
-    rewrite_shell_words_into, unescape_backtick_body, uppercase_var_names,
-    validate_shell_complexity, AstWalkInfo, FetchPipeSpec, ParamOp, RewriteEntry, RewriteTable,
-    ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL, MAX_SHELL_NEST_DEPTH, PARAM_EXEC_INTERNAL,
-    WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
+    preprocess_command, preprocess_multiple_redirects, preprocess_param_expansions,
+    rewrite_dynamic_commands, rewrite_shell_words, rewrite_shell_words_into,
+    unescape_backtick_body, uppercase_var_names, validate_shell_complexity, AstWalkInfo,
+    FetchPipeSpec, ParamOp, RewriteEntry, RewriteTable, ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL,
+    MAX_SHELL_NEST_DEPTH, MULTI_REDIR_INTERNAL, PARAM_EXEC_INTERNAL, WORD_EXEC_INTERNAL,
+    WORD_SETVAR_INTERNAL,
 };
 use super::search::{
     run_fd_sync, run_find_sync, run_search_sync, FdCommand, FindCommand, SearchCommand,
@@ -2667,6 +2668,13 @@ fn build_custom_commands(
             table: table.clone(),
         }),
     );
+    map.insert(
+        MULTI_REDIR_INTERNAL.to_string(),
+        Rc::new(MultiRedirExecCommand {
+            ctx: ctx.clone(),
+            deadline,
+        }),
+    );
     if !table.is_empty() {
         map.insert(
             WORD_SETVAR_INTERNAL.to_string(),
@@ -3102,6 +3110,240 @@ impl ShellCommand for DynExecCommand {
             deadline: self.deadline,
         }
         .execute(context)
+    }
+}
+
+/// Runs a command whose multiple redirects were rewritten by
+/// `preprocess_multiple_redirects` into spec triples in front of `--`:
+/// `__fastsh_multiredir <fd> <op> <target>... -- <argv>...`. Only used for
+/// commands that must keep running in the current shell state (a subshell
+/// would discard `cd`/`export`/`exit` effects) and to reject unsupported
+/// redirect forms with a clear error before anything runs. Targets arrive
+/// already expanded by the shell layer, so the `--root` fence is rechecked
+/// here on the concrete paths, mirroring `WordExecCommand`.
+struct MultiRedirExecCommand {
+    ctx: ExecCtx,
+    deadline: Option<Instant>,
+}
+
+impl ShellCommand for MultiRedirExecCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        let ctx = self.ctx.clone();
+        let deadline = self.deadline;
+        Box::pin(async move {
+            let err1 = |context: &mut ShellCommandContext, msg: &str| {
+                let _ = context.stderr.write_line(msg);
+                ExecuteResult::Continue(1, Vec::new(), Vec::new())
+            };
+            let sep = context
+                .args
+                .iter()
+                .position(|a| a.to_str() == Some("--"));
+            let Some(sep) = sep else {
+                return err1(&mut context, "internal multiredir entry missing `--`");
+            };
+            let spec_args: Vec<OsString> = context.args.drain(..sep).collect();
+            context.args.remove(0);
+            if !spec_args.len().is_multiple_of(3) {
+                return err1(&mut context, "internal multiredir spec is malformed");
+            }
+            let mut specs: Vec<(String, char, OsString)> = Vec::new();
+            for triple in spec_args.as_chunks::<3>().0 {
+                let fd = triple[0].to_string_lossy().into_owned();
+                let op = triple[1].to_string_lossy();
+                let op_char = if op.len() == 1 {
+                    op.chars().next().unwrap_or('?')
+                } else {
+                    '?'
+                };
+                if !matches!(fd.as_str(), "0" | "1" | "2" | "12" | "9")
+                    || !matches!(op_char, 'o' | 'a' | 'i' | 'd' | 'u')
+                {
+                    return err1(&mut context, "internal multiredir spec is malformed");
+                }
+                specs.push((fd, op_char, triple[2].clone()));
+            }
+
+            // LIFO drop order guarantees the file handles close BEFORE
+            // `redirect_guard` invalidates WorkspaceCache.
+            struct RedirectCacheGuard(Vec<PathBuf>);
+            impl Drop for RedirectCacheGuard {
+                fn drop(&mut self) {
+                    for path in &self.0 {
+                        workspace_cache::global().invalidate_file_mutation(path, true);
+                    }
+                }
+            }
+            let mut redirect_guard = RedirectCacheGuard(Vec::new());
+            let mut run_stdin = context.stdin.clone();
+            let mut run_stdout = context.stdout.clone();
+            let mut run_stderr = context.stderr.clone();
+            let cwd = context.state.cwd().clone();
+
+            for (fd, op, target) in &specs {
+                let raw_path = target.to_string_lossy().into_owned();
+                match op {
+                    'u' => {
+                        return err1(
+                            &mut context,
+                            &format!(
+                                "shell parse error: unsupported redirection `{raw_path}` with multiple redirects; supported forms are >file, >>file, <file, 2>file, 2>>file, >file 2>&1, 1>&2, &>file and &>>file"
+                            ),
+                        );
+                    }
+                    'i' => {
+                        if raw_path.is_empty() {
+                            return err1(&mut context, "redirect path was empty");
+                        }
+                        let resolved = resolve_arg_path(&cwd, &raw_path);
+                        if let Some(ref root) = ctx.root {
+                            if let Err(msg) = check_path_within_root_access(
+                                root,
+                                &resolved,
+                                PathAccess::Read,
+                            ) {
+                                return err1(&mut context, &msg);
+                            }
+                        }
+                        match File::open(&resolved) {
+                            Ok(f) => run_stdin = ShellPipeReader::from_std(f),
+                            Err(err) => {
+                                return err1(
+                                    &mut context,
+                                    &format!(
+                                        "error opening file for redirect ({}). {err:#}",
+                                        resolved.display()
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    'd' => {
+                        let to = raw_path.as_str();
+                        if fd == "2" && to == "1" {
+                            run_stderr = run_stdout.clone();
+                        } else if fd == "1" && to == "2" {
+                            run_stdout = run_stderr.clone();
+                        } else {
+                            return err1(
+                                &mut context,
+                                "only duplicating between stdout (1) and stderr (2) is supported",
+                            );
+                        }
+                    }
+                    'o' | 'a' => {
+                        if raw_path.is_empty() {
+                            return err1(&mut context, "redirect path was empty");
+                        }
+                        let pipe_w = if raw_path == "/dev/null"
+                            || raw_path.eq_ignore_ascii_case("NUL")
+                        {
+                            ShellPipeWriter::null()
+                        } else {
+                            let norm = normalize_windows_path(&raw_path);
+                            let resolved = if norm.is_absolute() {
+                                norm
+                            } else {
+                                resolve_arg_path(&cwd, &raw_path)
+                            };
+                            if let Some(ref root) = ctx.root {
+                                if let Err(msg) = check_path_within_root_access(
+                                    root,
+                                    &resolved,
+                                    PathAccess::Write,
+                                ) {
+                                    return err1(&mut context, &msg);
+                                }
+                            }
+                            workspace_cache::global()
+                                .invalidate_file_mutation(&resolved, true);
+                            redirect_guard.0.push(resolved.clone());
+                            let is_append = *op == 'a';
+                            match std::fs::OpenOptions::new()
+                                .write(true)
+                                .create(true)
+                                .append(is_append)
+                                .truncate(!is_append)
+                                .open(&resolved)
+                            {
+                                Ok(f) => ShellPipeWriter::from_std(f),
+                                Err(err) => {
+                                    return err1(
+                                        &mut context,
+                                        &format!(
+                                            "error opening file for redirect ({}). {err:#}",
+                                            resolved.display()
+                                        ),
+                                    );
+                                }
+                            }
+                        };
+                        match fd.as_str() {
+                            "1" => run_stdout = pipe_w,
+                            "2" => run_stderr = pipe_w,
+                            "12" => {
+                                run_stdout = pipe_w.clone();
+                                run_stderr = pipe_w;
+                            }
+                            _ => {
+                                return err1(
+                                    &mut context,
+                                    "only redirecting to stdout (1) and stderr (2) is supported",
+                                );
+                            }
+                        }
+                    }
+                    _ => return err1(&mut context, "internal multiredir spec is malformed"),
+                }
+            }
+
+            if context.args.is_empty() {
+                return ExecuteResult::Continue(0, Vec::new(), Vec::new());
+            }
+            let cmd_os = context.args.remove(0);
+            let cmd_str = cmd_os.to_string_lossy().into_owned();
+            if cmd_str.is_empty() {
+                let _ = run_stderr.write_line("command name was empty");
+                return ExecuteResult::Continue(1, Vec::new(), Vec::new());
+            }
+            if matches!(
+                cmd_str.as_str(),
+                DYN_EXEC_INTERNAL
+                    | WORD_EXEC_INTERNAL
+                    | WORD_SETVAR_INTERNAL
+                    | PARAM_EXEC_INTERNAL
+                    | MULTI_REDIR_INTERNAL
+                    | FG_DONE_INTERNAL
+                    | FG_EXIT_INTERNAL
+            ) {
+                let _ = run_stderr.write_line(&format!("{cmd_str}: command not found"));
+                return ExecuteResult::Continue(127, Vec::new(), Vec::new());
+            }
+            let sub_ctx = ShellCommandContext {
+                args: context.args,
+                state: context.state,
+                stdin: run_stdin,
+                stdout: run_stdout,
+                stderr: run_stderr,
+                execute_command_args: context.execute_command_args,
+            };
+            if let Some(cmd) = sub_ctx.state.resolve_custom_command(&cmd_os) {
+                return cmd.execute(sub_ctx).await;
+            }
+            let lower = cmd_str.to_ascii_lowercase();
+            if is_builtin_name(&lower) {
+                if let Some(cmd) = sub_ctx.state.resolve_custom_command(OsStr::new(&lower)) {
+                    return cmd.execute(sub_ctx).await;
+                }
+            }
+            ExternalWinCommand {
+                command_name: cmd_str,
+                ctx,
+                deadline,
+            }
+            .execute(sub_ctx)
+            .await
+        })
     }
 }
 
@@ -4028,6 +4270,9 @@ async fn try_direct_external(
     if is_reserved_shell_command(&lower) {
         return Ok(None);
     }
+    if name.eq_ignore_ascii_case(MULTI_REDIR_INTERNAL) {
+        return Ok(None);
+    }
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
         if spec.control_flow || !is_builtin_opted_out_env(spec, None) {
             return Ok(None);
@@ -4505,6 +4750,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
 
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
     let normalized_cmd = preprocess_command(cmd);
+    let normalized_cmd = preprocess_multiple_redirects(&normalized_cmd);
     let param_cmd =
         preprocess_param_expansions(&normalized_cmd).map_err(anyhow::Error::msg)?;
     let arith_cmd =

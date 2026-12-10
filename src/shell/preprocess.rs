@@ -20,6 +20,7 @@ pub(super) const ARITH_EXEC_INTERNAL: &str = "__fastsh_arith";
 pub(super) const PARAM_EXEC_INTERNAL: &str = "__fastsh_param";
 pub(super) const WORD_EXEC_INTERNAL: &str = "__fastsh_word_exec";
 pub(super) const WORD_SETVAR_INTERNAL: &str = "__fastsh_setvar";
+pub(super) const MULTI_REDIR_INTERNAL: &str = "__fastsh_multiredir";
 
 const HEAD_PIPE_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("quiet", Some('q'), Some("quiet")).with_aliases(&["silent"]),
@@ -818,6 +819,954 @@ pub fn preprocess_command(cmd: &str) -> String {
     }
 
     out
+}
+
+// ============================================================================
+// Multiple redirects per command
+// ============================================================================
+//
+// `deno_task_shell` 0.33 parses a whole run of trailing redirects after a
+// command and then rejects more than one with "Multiple redirects are
+// currently not supported." (`src/parser.rs` in the crate). Its AST holds a
+// single `Option<Redirect>` per command, so there is no way to hand it two
+// redirects for one command.
+//
+// The common agent shapes are `>out 2>&1`, `>out 2>err`, `2>err >out` and
+// `<in >out 2>&1`. To support them without forking the parser, this pass
+// runs on the preprocessed text before `parser::parse`:
+//
+// - A simple command with two or more redirects is rewritten as nested
+//   subshells, one redirect per level, in reverse order:
+//   `cmd >out 2>&1` becomes `(cmd 2>&1) >out` and `cmd 2>&1 >out` becomes
+//   `(cmd >out) 2>&1`. Deno applies the outer redirect first and the inner
+//   ones after, which is exactly the left-to-right fd order of the original
+//   text, so `2>&1` before `>out` correctly leaves stderr on the terminal.
+//   The innermost command keeps the existing single-redirect machinery
+//   (WordExec bash evaluation, root fence, cache invalidation), and every
+//   outer redirect is seen by the AST root walk like any subshell redirect.
+// - Commands whose first word changes shell state (`cd`, `export`, `exit`,
+//   assignments-only, ...) must not run in a subshell, where deno would
+//   discard the state change. Those use `__fastsh_multiredir` instead: the
+//   redirects become small literal spec triples in front of `--`, and the
+//   command itself runs in the current state with redirected streams.
+// - Redirect forms fastsh does not support (`2>&-`, fds above 2, `<&n`,
+//   `>&file`, `<>`) are routed to the same internal command, which reports
+//   the unsupported form and returns before running anything, instead of
+//   letting the command run with the wrong streams.
+//
+// Commands with zero or one redirect are left byte-for-byte unchanged, so
+// every existing single-redirect path (including heredoc rejection by the
+// upstream parser) keeps its current behavior. Segments containing a
+// heredoc operator bail out of the whole pass for the same reason.
+
+const MAX_MULTI_REDIRECTS: usize = 8;
+
+const STATEFUL_MULTI_REDIR_BUILTINS: &[&str] = &[
+    "cd",
+    "export",
+    "unset",
+    "exit",
+    "set",
+    "shopt",
+    "source",
+    ".",
+    "exec",
+    "eval",
+    "read",
+    "shift",
+    "return",
+    "break",
+    "continue",
+    "local",
+    "declare",
+    "readonly",
+    "trap",
+    "alias",
+    "unalias",
+    "pushd",
+    "popd",
+    "dirs",
+    "jobs",
+    "fg",
+    "bg",
+    "command",
+    "builtin",
+];
+
+fn mr_next_len(s: &str, i: usize) -> usize {
+    s[i..]
+        .chars()
+        .next()
+        .map_or(1, char::len_utf8)
+        .min(s.len().saturating_sub(i))
+        .max(1)
+}
+
+fn mr_skip_sq(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    s.len()
+}
+
+fn mr_skip_backtick(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    let mut was_escape = false;
+    while i < bytes.len() {
+        if bytes[i] == b'`' && !was_escape {
+            return i + 1;
+        }
+        was_escape = !was_escape && bytes[i] == b'\\';
+        i += 1;
+    }
+    s.len()
+}
+
+fn mr_skip_dq(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return i + 1;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 1 + mr_next_len(s, i + 1);
+            continue;
+        }
+        if matches!(b, b'$' | b'`') {
+            if let Some(end) = mr_atom_end(s, i) {
+                i = end;
+                continue;
+            }
+        }
+        i += mr_next_len(s, i);
+    }
+    s.len()
+}
+
+fn mr_atom_end(s: &str, i: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    match bytes[i] {
+        b'\'' => Some(mr_skip_sq(s, i)),
+        b'"' => Some(mr_skip_dq(s, i)),
+        b'`' => Some(mr_skip_backtick(s, i)),
+        b'$' => {
+            if s.as_bytes()[i..].starts_with(b"$((") {
+                Some(find_arith_close(s, i).unwrap_or(s.len()))
+            } else if s.as_bytes()[i..].starts_with(b"${") {
+                Some(find_param_close(s, i, false).unwrap_or(s.len()))
+            } else if s.as_bytes()[i..].starts_with(b"$(") {
+                Some(find_cmd_subst_close(s, i + 1).unwrap_or(s.len()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn mr_matching_paren(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = open + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        if let Some(end) = mr_atom_end(s, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    i += mr_next_len(s, i);
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += mr_next_len(s, i),
+        }
+    }
+    None
+}
+
+fn mr_word_end(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        if let Some(end) = mr_atom_end(s, i) {
+            i = end;
+            continue;
+        }
+        let b = bytes[i];
+        if matches!(
+            b,
+            b' ' | b'\t' | b'\n' | b'\r' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')'
+        ) {
+            break;
+        }
+        if b == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                i += mr_next_len(s, i);
+            }
+            continue;
+        }
+        i += mr_next_len(s, i);
+    }
+    i
+}
+
+fn mr_skip_ws(s: &str, mut i: usize) -> usize {
+    let bytes = s.as_bytes();
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    i
+}
+
+fn mr_transform_dq(s: &str, start: usize) -> (String, usize) {
+    let bytes = s.as_bytes();
+    let mut out = String::from("\"");
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            out.push('"');
+            return (out, i + 1);
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            let e = (i + 1 + mr_next_len(s, i + 1)).min(s.len());
+            out.push_str(&s[i..e]);
+            i = e;
+            continue;
+        }
+        if s.as_bytes()[i..].starts_with(b"$((") {
+            let e = find_arith_close(s, i).unwrap_or(s.len());
+            out.push_str(&s[i..e]);
+            i = e;
+            continue;
+        }
+        if s.as_bytes()[i..].starts_with(b"${") {
+            if let Some(e) = find_param_close(s, i, true) {
+                out.push_str("${");
+                out.push_str(&mr_transform_substs_only(&s[i + 2..e - 1]));
+                out.push('}');
+                i = e;
+                continue;
+            }
+        }
+        if s.as_bytes()[i..].starts_with(b"$(") {
+            if let Some(e) = find_cmd_subst_close(s, i + 1) {
+                out.push_str(&mr_cmd_subst_wrap(&mr_transform_list(&s[i + 2..e - 1])));
+                i = e;
+                continue;
+            }
+        }
+        if b == b'`' {
+            let e = mr_skip_backtick(s, i);
+            if e > i + 1 && bytes[e - 1] == b'`' {
+                out.push('`');
+                out.push_str(&mr_transform_list(&s[i + 1..e - 1]));
+                out.push('`');
+            } else {
+                out.push_str(&s[i..e]);
+            }
+            i = e;
+            continue;
+        }
+        let ch_len = mr_next_len(s, i);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    (out, i)
+}
+
+/// Rewrites command substitutions (and backticks) inside a `${...}` body,
+/// leaving the rest of the expansion text alone: `>` and friends in a
+/// parameter default are literal word text, not redirects.
+fn mr_transform_substs_only(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            let e = mr_skip_sq(s, i);
+            out.push_str(&s[i..e]);
+            i = e;
+            continue;
+        }
+        if b == b'"' {
+            let (t, e) = mr_transform_dq(s, i);
+            out.push_str(&t);
+            i = e;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            let e = (i + 1 + mr_next_len(s, i + 1)).min(s.len());
+            out.push_str(&s[i..e]);
+            i = e;
+            continue;
+        }
+        if s.as_bytes()[i..].starts_with(b"$((") {
+            let e = find_arith_close(s, i).unwrap_or(s.len());
+            out.push_str(&s[i..e]);
+            i = e;
+            continue;
+        }
+        if s.as_bytes()[i..].starts_with(b"${") {
+            if let Some(e) = find_param_close(s, i, false) {
+                out.push_str("${");
+                out.push_str(&mr_transform_substs_only(&s[i + 2..e - 1]));
+                out.push('}');
+                i = e;
+                continue;
+            }
+        }
+        if s.as_bytes()[i..].starts_with(b"$(") {
+            if let Some(e) = find_cmd_subst_close(s, i + 1) {
+                out.push_str(&mr_cmd_subst_wrap(&mr_transform_list(&s[i + 2..e - 1])));
+                i = e;
+                continue;
+            }
+        }
+        if b == b'`' {
+            let e = mr_skip_backtick(s, i);
+            if e > i + 1 && bytes[e - 1] == b'`' {
+                out.push('`');
+                out.push_str(&mr_transform_list(&s[i + 1..e - 1]));
+                out.push('`');
+            } else {
+                out.push_str(&s[i..e]);
+            }
+            i = e;
+            continue;
+        }
+        let ch_len = mr_next_len(s, i);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    out
+}
+
+/// Wraps a transformed command-substitution body. A body that starts with
+/// `(` (a nested-subshell rewrite) gets a separating space so the result
+/// cannot be misread as a `$((...))` arithmetic expansion by the later
+/// arithmetic pass.
+fn mr_cmd_subst_wrap(inner: &str) -> String {
+    if inner.trim_start().starts_with('(') {
+        format!("$( {inner})")
+    } else {
+        format!("$({inner})")
+    }
+}
+
+fn mr_flush_segment(out: &mut String, seg: &mut String) {
+    if !seg.is_empty() {
+        out.push_str(&mr_process_segment(seg));
+        seg.clear();
+    }
+}
+
+fn mr_at_comment_boundary(seg: &str) -> bool {
+    seg.is_empty()
+        || seg.ends_with(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+}
+
+/// Rewrites multiple redirects in every simple command of a command list.
+/// Separators (`;`, newlines, `&&`, `||`, `|`, `|&`, a bare `&`) and the
+/// text around them are copied through; only segments that carry two or
+/// more redirects change shape. See the section comment above.
+pub(super) fn preprocess_multiple_redirects(cmd: &str) -> String {
+    mr_transform_list(cmd)
+}
+
+fn mr_transform_list(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut seg = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            let e = mr_skip_sq(input, i);
+            seg.push_str(&input[i..e]);
+            i = e;
+            continue;
+        }
+        if b == b'"' {
+            let (t, e) = mr_transform_dq(input, i);
+            seg.push_str(&t);
+            i = e;
+            continue;
+        }
+        if b == b'\\' {
+            let mut e = i + 1;
+            if e < bytes.len() {
+                e += mr_next_len(input, e);
+            }
+            seg.push_str(&input[i..e.min(input.len())]);
+            i = e;
+            continue;
+        }
+        if input.as_bytes()[i..].starts_with(b"$((") {
+            let e = find_arith_close(input, i).unwrap_or(input.len());
+            seg.push_str(&input[i..e]);
+            i = e;
+            continue;
+        }
+        if input.as_bytes()[i..].starts_with(b"${") {
+            if let Some(e) = find_param_close(input, i, false) {
+                seg.push_str("${");
+                seg.push_str(&mr_transform_substs_only(&input[i + 2..e - 1]));
+                seg.push('}');
+                i = e;
+                continue;
+            }
+        }
+        if input.as_bytes()[i..].starts_with(b"$(") {
+            if let Some(e) = find_cmd_subst_close(input, i + 1) {
+                seg.push_str(&mr_cmd_subst_wrap(&mr_transform_list(&input[i + 2..e - 1])));
+                i = e;
+                continue;
+            }
+        }
+        if b == b'`' {
+            let e = mr_skip_backtick(input, i);
+            if e > i + 1 && bytes[e - 1] == b'`' {
+                seg.push('`');
+                seg.push_str(&mr_transform_list(&input[i + 1..e - 1]));
+                seg.push('`');
+            } else {
+                seg.push_str(&input[i..e]);
+            }
+            i = e;
+            continue;
+        }
+        if b == b'(' {
+            if let Some(close) = mr_matching_paren(input, i) {
+                seg.push('(');
+                seg.push_str(&mr_transform_list(&input[i + 1..close]));
+                seg.push(')');
+                i = close + 1;
+            } else {
+                seg.push('(');
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'<' && bytes.get(i + 1) == Some(&b'<') {
+            // Heredoc operator at this level: leave the whole span to the
+            // upstream parser, which rejects it today.
+            return input.to_string();
+        }
+        if b == b';' || b == b'\n' {
+            mr_flush_segment(&mut out, &mut seg);
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'&' {
+            if seg.ends_with('>') || bytes.get(i + 1) == Some(&b'>') {
+                // Part of `>&n` (fd dup, the `>` is already in the segment)
+                // or of `&>` / `&>>`.
+                seg.push('&');
+                i += 1;
+            } else if bytes.get(i + 1) == Some(&b'&') {
+                mr_flush_segment(&mut out, &mut seg);
+                out.push_str("&&");
+                i += 2;
+            } else {
+                mr_flush_segment(&mut out, &mut seg);
+                out.push('&');
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'|' {
+            mr_flush_segment(&mut out, &mut seg);
+            if bytes.get(i + 1) == Some(&b'|') {
+                out.push_str("||");
+                i += 2;
+            } else if bytes.get(i + 1) == Some(&b'&') {
+                out.push_str("|&");
+                i += 2;
+            } else {
+                out.push('|');
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'#' && mr_at_comment_boundary(&seg) {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += mr_next_len(input, i);
+            }
+            seg.push_str(&input[start..i]);
+            continue;
+        }
+        let ch_len = mr_next_len(input, i);
+        seg.push_str(&input[i..i + ch_len]);
+        i += ch_len;
+    }
+    mr_flush_segment(&mut out, &mut seg);
+    out
+}
+
+#[derive(Clone)]
+struct MultiRedir {
+    start: usize,
+    end: usize,
+    /// Canonical one-redirect text for the nested-subshell form.
+    canonical: String,
+    /// Literal spec tokens for the internal wrapper command.
+    fd_code: &'static str,
+    op_code: char,
+    /// Verbatim target word text (or dup fd digits, or the quoted verbatim
+    /// redirect text for a `u` unsupported spec).
+    emit_target: String,
+    unsupported: Option<String>,
+}
+
+fn mr_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn mr_unsupported(seg: &str, start: usize, end: usize, reason: String) -> MultiRedir {
+    MultiRedir {
+        start,
+        end,
+        canonical: String::new(),
+        fd_code: "9",
+        op_code: 'u',
+        emit_target: mr_single_quote(&seg[start..end]),
+        unsupported: Some(reason),
+    }
+}
+
+/// Parses one `>` or `<` redirect whose operator starts at `op_idx`.
+/// `span_start` covers any fd digits in front of the operator. Returns the
+/// redirect and the index just past its target, or `None` to bail out of
+/// the whole segment (missing target text keeps the upstream error).
+fn mr_parse_redirect(
+    seg: &str,
+    op_idx: usize,
+    fd: Option<u32>,
+    span_start: usize,
+) -> Option<(MultiRedir, usize)> {
+    let bytes = seg.as_bytes();
+    let is_output = bytes[op_idx] == b'>';
+    let mut j = op_idx + 1;
+    let mut append = false;
+    if is_output {
+        if bytes.get(j) == Some(&b'>') {
+            append = true;
+            j += 1;
+        } else if bytes.get(j) == Some(&b'|') {
+            j += 1;
+        }
+    } else {
+        if bytes.get(j) == Some(&b'<') {
+            return None;
+        }
+        if bytes.get(j) == Some(&b'>') {
+            let tstart = mr_skip_ws(seg, j + 1);
+            let tend = mr_word_end(seg, tstart);
+            let end = if tend == tstart { j + 1 } else { tend };
+            return Some((
+                mr_unsupported(
+                    seg,
+                    span_start,
+                    end,
+                    "read-write redirection `<>` is not supported".to_string(),
+                ),
+                end,
+            ));
+        }
+    }
+
+    if bytes.get(j) == Some(&b'&') {
+        let after = j + 1;
+        match bytes.get(after) {
+            Some(d) if d.is_ascii_digit() => {
+                let mut e = after;
+                while e < bytes.len() && bytes[e].is_ascii_digit() {
+                    e += 1;
+                }
+                let to: Option<u32> = seg[after..e].parse().ok();
+                if !is_output {
+                    return Some((
+                        mr_unsupported(
+                            seg,
+                            span_start,
+                            e,
+                            "input redirection from a file descriptor (`<&n`) is not supported"
+                                .to_string(),
+                        ),
+                        e,
+                    ));
+                }
+                let from = fd.unwrap_or(1);
+                return Some((match to {
+                    Some(to) if matches!(from, 1 | 2) && matches!(to, 1 | 2) => MultiRedir {
+                        start: span_start,
+                        end: e,
+                        canonical: format!("{from}>&{to}"),
+                        fd_code: if from == 2 { "2" } else { "1" },
+                        op_code: 'd',
+                        emit_target: to.to_string(),
+                        unsupported: None,
+                    },
+                    _ => mr_unsupported(
+                        seg,
+                        span_start,
+                        e,
+                        format!(
+                            "duplicating to a file descriptor other than 1 or 2 (`{from}>&{}`) is not supported",
+                            &seg[after..e]
+                        ),
+                    ),
+                }, e));
+            }
+            Some(b'-') => {
+                return Some((
+                    mr_unsupported(
+                        seg,
+                        span_start,
+                        after + 1,
+                        "closing a file descriptor (`>&-`) is not supported".to_string(),
+                    ),
+                    after + 1,
+                ));
+            }
+            _ => {
+                let tend = mr_word_end(seg, after);
+                if tend == after {
+                    return None;
+                }
+                return Some((
+                    mr_unsupported(
+                        seg,
+                        span_start,
+                        tend,
+                        "redirecting both streams with `>&file` is not supported; use `&>file` or `>file 2>&1`"
+                            .to_string(),
+                    ),
+                    tend,
+                ));
+            }
+        }
+    }
+
+    let tstart = mr_skip_ws(seg, j);
+    let tend = mr_word_end(seg, tstart);
+    if tend == tstart {
+        return None;
+    }
+    let target = &seg[tstart..tend];
+    let redir = if is_output {
+        match fd {
+            None | Some(1) => MultiRedir {
+                start: span_start,
+                end: tend,
+                canonical: if append {
+                    format!(">>{target}")
+                } else {
+                    format!(">{target}")
+                },
+                fd_code: "1",
+                op_code: if append { 'a' } else { 'o' },
+                emit_target: target.to_string(),
+                unsupported: None,
+            },
+            Some(2) => MultiRedir {
+                start: span_start,
+                end: tend,
+                canonical: if append {
+                    format!("2>>{target}")
+                } else {
+                    format!("2>{target}")
+                },
+                fd_code: "2",
+                op_code: if append { 'a' } else { 'o' },
+                emit_target: target.to_string(),
+                unsupported: None,
+            },
+            Some(n) => mr_unsupported(
+                seg,
+                span_start,
+                tend,
+                format!("redirecting file descriptor {n} is not supported (only 1 and 2)"),
+            ),
+        }
+    } else {
+        match fd {
+            None | Some(0) => MultiRedir {
+                start: span_start,
+                end: tend,
+                canonical: format!("<{target}"),
+                fd_code: "0",
+                op_code: 'i',
+                emit_target: target.to_string(),
+                unsupported: None,
+            },
+            Some(n) => mr_unsupported(
+                seg,
+                span_start,
+                tend,
+                format!("input redirection on file descriptor {n} is not supported"),
+            ),
+        }
+    };
+    Some((redir, tend))
+}
+
+struct SegScan {
+    redirs: Vec<MultiRedir>,
+    has_comment: bool,
+}
+
+fn mr_scan_segment(seg: &str) -> Option<SegScan> {
+    let bytes = seg.as_bytes();
+    let mut redirs = Vec::new();
+    let mut has_comment = false;
+    let mut i = 0usize;
+    let mut token_start: Option<usize> = None;
+    let mut token_digits = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' && token_start.is_none() {
+            has_comment = true;
+            break;
+        }
+        if b == b'(' {
+            if token_start.is_none() {
+                token_start = Some(i);
+            }
+            token_digits = false;
+            i = mr_matching_paren(seg, i).map_or(bytes.len(), |c| c + 1);
+            continue;
+        }
+        if let Some(end) = mr_atom_end(seg, i) {
+            if token_start.is_none() {
+                token_start = Some(i);
+            }
+            token_digits = false;
+            i = end;
+            continue;
+        }
+        if b == b'\\' {
+            if token_start.is_none() {
+                token_start = Some(i);
+            }
+            token_digits = false;
+            i += 1;
+            if i < bytes.len() {
+                i += mr_next_len(seg, i);
+            }
+            continue;
+        }
+        if b == b' ' || b == b'\t' {
+            token_start = None;
+            token_digits = false;
+            i += 1;
+            continue;
+        }
+        if b == b'&' && bytes.get(i + 1) == Some(&b'>') {
+            // `&>file` / `&>>file`: both streams to one file.
+            let mut j = i + 2;
+            let append = bytes.get(j) == Some(&b'>');
+            if append {
+                j += 1;
+            }
+            let tstart = mr_skip_ws(seg, j);
+            let tend = mr_word_end(seg, tstart);
+            if tend == tstart {
+                return None;
+            }
+            let target = &seg[tstart..tend];
+            redirs.push(MultiRedir {
+                start: i,
+                end: tend,
+                canonical: if append {
+                    format!("&>>{target}")
+                } else {
+                    format!("&>{target}")
+                },
+                fd_code: "12",
+                op_code: if append { 'a' } else { 'o' },
+                emit_target: target.to_string(),
+                unsupported: None,
+            });
+            token_start = None;
+            token_digits = false;
+            i = tend;
+            continue;
+        }
+        if b == b'>' || b == b'<' {
+            let fd = if token_start.is_some() && token_digits {
+                token_start.and_then(|ts| seg[ts..i].parse::<u32>().ok())
+            } else {
+                None
+            };
+            let span_start = if fd.is_some() {
+                token_start.unwrap_or(i)
+            } else {
+                i
+            };
+            let (redir, end) = mr_parse_redirect(seg, i, fd, span_start)?;
+            redirs.push(redir);
+            token_start = None;
+            token_digits = false;
+            i = end;
+            continue;
+        }
+        if token_start.is_none() {
+            token_start = Some(i);
+            token_digits = b.is_ascii_digit();
+        } else if !b.is_ascii_digit() {
+            token_digits = false;
+        }
+        i += mr_next_len(seg, i);
+    }
+    Some(SegScan { redirs, has_comment })
+}
+
+/// Walks leading `!` and `NAME=value` tokens of a redirect-free body.
+/// Returns the byte offset where those tokens end and the first command
+/// word: `None` when the body has no command word at all (assignments
+/// only), `Some(None)` when the word is dynamic or a subshell group, and
+/// `Some(Some(literal))` with the lowercased, unquoted word otherwise.
+fn mr_prefix_walk(body: &str) -> (usize, Option<Option<String>>) {
+    let mut i = 0usize;
+    let mut env_end = 0usize;
+    loop {
+        i = mr_skip_ws(body, i);
+        if i >= body.len() {
+            return (env_end, None);
+        }
+        if body.as_bytes()[i] == b'(' {
+            return (env_end, Some(None));
+        }
+        let e = mr_word_end(body, i);
+        if e == i {
+            return (env_end, Some(None));
+        }
+        let tok = &body[i..e];
+        if tok == "!" {
+            i = e;
+            env_end = e;
+            continue;
+        }
+        if !tok.starts_with('\'')
+            && !tok.starts_with('"')
+            && is_valid_var_assign_prefix(tok)
+        {
+            i = e;
+            env_end = e;
+            continue;
+        }
+        if tok.contains('$') || tok.contains('`') {
+            return (env_end, Some(None));
+        }
+        let word = unquote_simple_word(tok);
+        let base = word
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(&word)
+            .strip_suffix(".exe")
+            .unwrap_or(word.rsplit(['/', '\\']).next().unwrap_or(&word))
+            .to_ascii_lowercase();
+        return (env_end, Some(Some(base)));
+    }
+}
+
+fn mr_wrapper_segment(body: &str, redirs: &[MultiRedir]) -> String {
+    let (env_end, _) = mr_prefix_walk(body);
+    let env_prefix = body[..env_end].trim();
+    let rest = body[env_end..].trim();
+    let mut out = String::new();
+    if !env_prefix.is_empty() {
+        out.push_str(env_prefix);
+        out.push(' ');
+    }
+    out.push_str(MULTI_REDIR_INTERNAL);
+    for r in redirs {
+        out.push(' ');
+        out.push_str(r.fd_code);
+        out.push(' ');
+        out.push(r.op_code);
+        out.push(' ');
+        out.push_str(&r.emit_target);
+    }
+    out.push_str(" -- ");
+    out.push_str(rest);
+    out
+}
+
+fn mr_process_segment(seg: &str) -> String {
+    let Some(scan) = mr_scan_segment(seg) else {
+        return seg.to_string();
+    };
+    if scan.redirs.len() <= 1 || scan.redirs.len() > MAX_MULTI_REDIRECTS {
+        return seg.to_string();
+    }
+    let mut body = String::with_capacity(seg.len());
+    let mut last = 0usize;
+    for r in &scan.redirs {
+        body.push_str(&seg[last..r.start]);
+        body.push(' ');
+        last = r.end;
+    }
+    body.push_str(&seg[last..]);
+    if body.trim().is_empty() {
+        return seg.to_string();
+    }
+    if let Some(u) = scan.redirs.iter().find(|r| r.unsupported.is_some()) {
+        if scan.has_comment {
+            return seg.to_string();
+        }
+        let one = [u.clone()];
+        return mr_wrapper_segment(&body, &one);
+    }
+    let (_, first) = mr_prefix_walk(&body);
+    match first {
+        None => seg.to_string(),
+        Some(Some(word)) if STATEFUL_MULTI_REDIR_BUILTINS.contains(&word.as_str()) => {
+            if scan.has_comment {
+                seg.to_string()
+            } else {
+                mr_wrapper_segment(&body, &scan.redirs)
+            }
+        }
+        _ => {
+            let mut result = body.trim().to_string();
+            for r in scan.redirs.iter().rev() {
+                result = if scan.has_comment {
+                    format!("({result}\n) {}", r.canonical)
+                } else {
+                    format!("({result}) {}", r.canonical)
+                };
+            }
+            result
+        }
+    }
 }
 
 // ============================================================================
@@ -3322,7 +4271,9 @@ fn collect_command(
             }
             if let Some(first) = simple.args.first() {
                 if let Some(name) = literal_word_text(first) {
-                    if is_builtin_name(&name) {
+                    if name == MULTI_REDIR_INTERNAL {
+                        info.has_builtin = true;
+                    } else if is_builtin_name(&name) {
                         let lower = name.to_ascii_lowercase();
                         info.used_builtins.insert(lower.clone());
                         if is_control_flow_builtin(&lower, root.is_some()) {
