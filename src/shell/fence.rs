@@ -598,20 +598,34 @@ fn resolve_cwd_target(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
 /// Process-wide cache of resolved cwds, keyed by the lexical absolute
 /// target and validated by directory-ness plus the directory mtime.
 /// Only used on the no-`--root` path; rooted calls keep the full
-/// canonicalize. Misses fall back to the current resolution.
-static RESOLVED_CWD_CACHE: std::sync::Mutex<
-    Option<std::collections::HashMap<String, (PathBuf, std::time::SystemTime)>>,
-> = std::sync::Mutex::new(None);
+/// canonicalize. Misses fall back to the current resolution. Entries are
+/// only stored and trusted while the key path itself is a plain directory
+/// (never a symlink or reparse point), because a junction can be
+/// repointed at another directory while the old resolved target still
+/// exists with an unchanged mtime.
+type ResolvedCwdEntry = (PathBuf, std::time::SystemTime, std::time::SystemTime);
+
+static RESOLVED_CWD_CACHE: std::sync::Mutex<Option<std::collections::HashMap<String, ResolvedCwdEntry>>> =
+    std::sync::Mutex::new(None);
 
 pub fn resolve_cwd_cached(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
     let abs = resolve_cwd_target(cwd)?;
     let key = abs.to_string_lossy().into_owned();
-    if let Ok(guard) = RESOLVED_CWD_CACHE.lock() {
-        if let Some(map) = guard.as_ref() {
-            if let Some((resolved, mtime)) = map.get(&key) {
-                if let Ok(meta) = fs::metadata(resolved) {
-                    if meta.is_dir() && meta.modified().ok() == Some(*mtime) {
-                        return Ok(resolved.clone());
+    let key_meta = fs::symlink_metadata(&abs).ok();
+    let key_plain = key_meta.as_ref().is_some_and(|m| !is_reparse_or_symlink(m));
+    if key_plain {
+        if let Ok(guard) = RESOLVED_CWD_CACHE.lock() {
+            if let Some(map) = guard.as_ref() {
+                if let Some((resolved, resolved_mtime, key_mtime)) = map.get(&key) {
+                    let key_fresh = key_meta
+                        .as_ref()
+                        .is_some_and(|m| m.modified().ok() == Some(*key_mtime));
+                    if key_fresh {
+                        if let Ok(meta) = fs::metadata(resolved) {
+                            if meta.is_dir() && meta.modified().ok() == Some(*resolved_mtime) {
+                                return Ok(resolved.clone());
+                            }
+                        }
                     }
                 }
             }
@@ -619,13 +633,17 @@ pub fn resolve_cwd_cached(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
     }
     match canonicalize_clean(&abs) {
         Ok(canon) => {
-            if let Ok(mtime) = fs::metadata(&canon).and_then(|m| m.modified()) {
-                if let Ok(mut guard) = RESOLVED_CWD_CACHE.lock() {
-                    let map = guard.get_or_insert_with(std::collections::HashMap::new);
-                    if map.len() >= 32 {
-                        map.clear();
+            if key_plain {
+                let resolved_mtime = fs::metadata(&canon).and_then(|m| m.modified()).ok();
+                let key_mtime = key_meta.as_ref().and_then(|m| m.modified().ok());
+                if let (Some(resolved_mtime), Some(key_mtime)) = (resolved_mtime, key_mtime) {
+                    if let Ok(mut guard) = RESOLVED_CWD_CACHE.lock() {
+                        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+                        if map.len() >= 32 {
+                            map.clear();
+                        }
+                        map.insert(key, (canon.clone(), resolved_mtime, key_mtime));
                     }
-                    map.insert(key, (canon.clone(), mtime));
                 }
             }
             Ok(canon)

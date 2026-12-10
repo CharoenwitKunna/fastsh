@@ -4183,15 +4183,43 @@ async fn try_direct_external(
     )))
 }
 
+/// True when `preprocess_command` would rewrite something in this text:
+/// a colon-slash (drive) prefix, a `/dev/null` substring (case-insensitive,
+/// a superset of the exact rewrite), or an MSYS `/<letter>/...` path. The
+/// gate must fall through for these so operands reach the builtin in
+/// preprocessed form, exactly like the full pipeline.
+fn trivial_has_preprocess_trigger(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    if bytes.windows(2).any(|w| w == b":/" || w == b":\\") {
+        return true;
+    }
+    if bytes
+        .windows(3)
+        .any(|w| w[0] == b'/' && w[1].is_ascii_alphabetic() && w[2] == b'/')
+    {
+        return true;
+    }
+    let needle = b"/dev/null";
+    bytes
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Conservative pre-parse gate for trivial Instant builtins: only plain
-/// whitespace-separated tokens made of `[A-Za-z0-9._/:@%+=,-]` qualify, so
+/// space/tab-separated tokens made of `[A-Za-z0-9._/:@%+=,-]` qualify, so
 /// quoting, expansion, globbing, redirection, and operators can never
-/// reach the fast path. Anything else falls through to the full pipeline.
+/// reach the fast path. Control bytes other than tab are rejected (the
+/// shell lexer does not treat form feed or vertical tab as whitespace),
+/// as are preprocess trigger patterns. Anything else falls through to
+/// the full pipeline unchanged.
 fn trivial_micro_command(cmd: &str) -> Option<(String, Vec<String>)> {
-    if cmd.bytes().any(|b| b == b'\n' || b == b'\r') {
+    if cmd.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
         return None;
     }
-    let mut tokens = cmd.split_ascii_whitespace();
+    if trivial_has_preprocess_trigger(cmd) {
+        return None;
+    }
+    let mut tokens = cmd.split([' ', '\t']).filter(|token| !token.is_empty());
     let name = tokens.next()?;
     if name.contains('=') {
         return None;
@@ -5259,7 +5287,7 @@ mod tests {
 
     #[test]
     fn trivial_gate_accepts_plain_instant_tokens() {
-        for cmd in ["true", "basename in.txt", "echo hi", "pwd", ":"] {
+        for cmd in ["true", "basename in.txt", "echo hi", "pwd", ":", "basename\tin.txt"] {
             let (name, args) = trivial_micro_command(cmd).unwrap_or_else(|| panic!("{cmd}"));
             assert!(trivial_micro_candidate(&name, &args), "{cmd}");
         }
@@ -5284,5 +5312,28 @@ mod tests {
                 assert!(!trivial_micro_candidate(&name, &args), "{cmd}");
             }
         }
+    }
+
+    #[test]
+    fn trivial_gate_rejects_preprocess_triggers_and_control_bytes() {
+        // These operands are rewritten by preprocess_command, so the gate
+        // must fall through to the full pipeline for them.
+        for cmd in [
+            "dirname /f/a/b",
+            "dirname /x/y/z.txt",
+            "dirname c:/a/b",
+            "basename /dev/null",
+            "echo c:/a/b",
+            "hostname /f/a",
+            "date /f/a",
+            "whoami /dev/null",
+            "echo /DEV/NULL",
+        ] {
+            assert!(trivial_micro_command(cmd).is_none(), "{cmd}");
+        }
+        // split_ascii_whitespace used to swallow form feed as a separator;
+        // the shell lexer does not, so control bytes never take the gate.
+        assert!(trivial_micro_command("echo a\u{c}b").is_none());
+        assert!(trivial_micro_command("echo a\u{b}b").is_none());
     }
 }
