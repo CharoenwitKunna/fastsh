@@ -3162,6 +3162,14 @@ mod tests {
             mr("cd sub >out.txt 2>err.txt"),
             "__fastsh_multiredir 1 o out.txt 2 o err.txt -- cd sub"
         );
+        assert_eq!(
+            mr("$cmd sub >out.txt 2>err.txt"),
+            "__fastsh_multiredir 1 o out.txt 2 o err.txt -- $cmd sub"
+        );
+        assert_eq!(
+            mr("(echo hi) >out.txt 2>err.txt"),
+            "(((echo hi)) 2>err.txt) >out.txt"
+        );
         assert!(
             mr("echo hi 2>&- >out.txt").contains("__fastsh_multiredir 9 u '2>&-'"),
             "{}",
@@ -3296,6 +3304,118 @@ mod tests {
             fs::read_to_string(base.join("out.txt")).unwrap(),
             "hi\n"
         );
+
+        workspace_cache::global().unwatch_root(&base_clean);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn multiple_redirects_root_fence_and_dynamic_state() {
+        let base = std::env::temp_dir()
+            .join(format!("fastsh_multi_redir_fix_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root_dir = base.join("rootdir");
+        let sub = root_dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(base.join("secret.txt"), "TOPSECRET_OUTSIDE_ROOT\n").unwrap();
+        fs::write(root_dir.join("inside.txt"), "INSIDE_OK\n").unwrap();
+        let base_clean = canonicalize_clean(&base).unwrap();
+        let root_clean = canonicalize_clean(&root_dir).unwrap();
+        let sub_clean = canonicalize_clean(&sub).unwrap();
+        let base_s = base_clean.to_string_lossy().into_owned();
+        let sub_s = sub_clean.to_string_lossy().into_owned();
+
+        // A wrapped `cd ..` must move the simulated cwd too, or the
+        // following input redirect would be judged against the pre-cd
+        // directory and escape --root at runtime. Blocked before running.
+        let r = run_command_with_root(
+            "cd .. >o1.txt 2>e1.txt && cat <../secret.txt",
+            Some(&sub_s),
+            None,
+            Some(&root_clean),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(
+            r.stderr.contains("[blocked by --root"),
+            "stderr: {}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("TOPSECRET"), "stdout: {}", r.stdout);
+        assert!(!sub.join("o1.txt").exists());
+
+        // Dynamic cd argument: simulated cwd becomes unknown, and a
+        // relative redirect after it is blocked under --root.
+        let r = run_command_with_root(
+            "DIR=..; cd $DIR >o1.txt 2>e1.txt && cat <../secret.txt",
+            Some(&sub_s),
+            None,
+            Some(&root_clean),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(
+            r.stderr.contains("[blocked by --root"),
+            "stderr: {}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("TOPSECRET"), "stdout: {}", r.stdout);
+
+        // The same wrapped cd to a still-inside target keeps working.
+        let r = run_command_with_root(
+            "cd .. >o1.txt 2>e1.txt && cat <inside.txt",
+            Some(&sub_s),
+            None,
+            Some(&root_clean),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(r.stdout.contains("INSIDE_OK"), "stdout: {}", r.stdout);
+
+        // A dynamic command name that expands to `cd` persists through
+        // the wrapper, like the single-redirect DynExec form, and the
+        // redirect files land in the pre-cd cwd.
+        let r = run_command(
+            "cmd=cd; $cmd rootdir >o1.txt 2>e1.txt && pwd",
+            Some(&base_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(!r.timed_out);
+        assert!(
+            r.stdout.contains("rootdir"),
+            "expected persisted cwd in stdout: {}",
+            r.stdout
+        );
+        assert!(base.join("o1.txt").is_file());
+        assert!(base.join("e1.txt").is_file());
+
+        // Dynamic name resolving to a builtin external and to an unknown
+        // command through the wrapper.
+        let r = run_command(
+            "cmd=echo; $cmd hello >o1.txt 2>e1.txt",
+            Some(&base_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(fs::read_to_string(base.join("o1.txt")).unwrap(), "hello\n");
+
+        let r = run_command(
+            "cmd=nosuchcmd123; $cmd hi >o1.txt 2>e1.txt",
+            Some(&base_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 127, "stderr: {}", r.stderr);
+        assert!(!r.timed_out);
 
         workspace_cache::global().unwatch_root(&base_clean);
         let _ = fs::remove_dir_all(&base);

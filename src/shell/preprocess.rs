@@ -846,7 +846,10 @@ pub fn preprocess_command(cmd: &str) -> String {
 //   outer redirect is seen by the AST root walk like any subshell redirect.
 // - Commands whose first word changes shell state (`cd`, `export`, `exit`,
 //   assignments-only, ...) must not run in a subshell, where deno would
-//   discard the state change. Those use `__fastsh_multiredir` instead: the
+//   discard the state change. A dynamic command name (`$cmd ...`) takes
+//   the same path, since it may expand to `cd` and the single-redirect
+//   form already persists such state changes via DynExec. Those use
+//   `__fastsh_multiredir` instead: the
 //   redirects become small literal spec triples in front of `--`, and the
 //   command itself runs in the current state with redirected streams.
 // - Redirect forms fastsh does not support (`2>&-`, fds above 2, `<&n`,
@@ -1648,25 +1651,35 @@ fn mr_scan_segment(seg: &str) -> Option<SegScan> {
     Some(SegScan { redirs, has_comment })
 }
 
+enum MrFirstWord {
+    /// No command word at all (assignments only).
+    None,
+    /// The command name is dynamic (`$cmd`, `` `cmd` ``): it may expand to
+    /// a stateful builtin, so the segment must not run in a subshell.
+    Dynamic,
+    /// The body starts with a subshell group.
+    Subshell,
+    /// Lowercased, unquoted literal command word.
+    Literal(String),
+}
+
 /// Walks leading `!` and `NAME=value` tokens of a redirect-free body.
 /// Returns the byte offset where those tokens end and the first command
-/// word: `None` when the body has no command word at all (assignments
-/// only), `Some(None)` when the word is dynamic or a subshell group, and
-/// `Some(Some(literal))` with the lowercased, unquoted word otherwise.
-fn mr_prefix_walk(body: &str) -> (usize, Option<Option<String>>) {
+/// word classification.
+fn mr_prefix_walk(body: &str) -> (usize, MrFirstWord) {
     let mut i = 0usize;
     let mut env_end = 0usize;
     loop {
         i = mr_skip_ws(body, i);
         if i >= body.len() {
-            return (env_end, None);
+            return (env_end, MrFirstWord::None);
         }
         if body.as_bytes()[i] == b'(' {
-            return (env_end, Some(None));
+            return (env_end, MrFirstWord::Subshell);
         }
         let e = mr_word_end(body, i);
         if e == i {
-            return (env_end, Some(None));
+            return (env_end, MrFirstWord::Dynamic);
         }
         let tok = &body[i..e];
         if tok == "!" {
@@ -1683,7 +1696,7 @@ fn mr_prefix_walk(body: &str) -> (usize, Option<Option<String>>) {
             continue;
         }
         if tok.contains('$') || tok.contains('`') {
-            return (env_end, Some(None));
+            return (env_end, MrFirstWord::Dynamic);
         }
         let word = unquote_simple_word(tok);
         let base = word
@@ -1693,7 +1706,7 @@ fn mr_prefix_walk(body: &str) -> (usize, Option<Option<String>>) {
             .strip_suffix(".exe")
             .unwrap_or(word.rsplit(['/', '\\']).next().unwrap_or(&word))
             .to_ascii_lowercase();
-        return (env_end, Some(Some(base)));
+        return (env_end, MrFirstWord::Literal(base));
     }
 }
 
@@ -1747,8 +1760,22 @@ fn mr_process_segment(seg: &str) -> String {
     }
     let (_, first) = mr_prefix_walk(&body);
     match first {
-        None => seg.to_string(),
-        Some(Some(word)) if STATEFUL_MULTI_REDIR_BUILTINS.contains(&word.as_str()) => {
+        MrFirstWord::None => seg.to_string(),
+        // A dynamic command name may expand to a stateful builtin such as
+        // `cd`. The single-redirect form runs it through DynExec in the
+        // current state, so the multi-redirect form goes through the
+        // wrapper too instead of silently discarding the state change in
+        // a subshell. Subshell bodies keep the nested rewrite.
+        MrFirstWord::Dynamic => {
+            if scan.has_comment {
+                seg.to_string()
+            } else {
+                mr_wrapper_segment(&body, &scan.redirs)
+            }
+        }
+        MrFirstWord::Literal(word)
+            if STATEFUL_MULTI_REDIR_BUILTINS.contains(&word.as_str()) =>
+        {
             if scan.has_comment {
                 seg.to_string()
             } else {
@@ -4243,6 +4270,138 @@ fn collect_pipeline_inner(
     Ok(())
 }
 
+/// Simulates the cwd effect of a literal `cd` command word list (`args[0]`
+/// is the `cd` word) on the AST walk. Unknown or dynamic targets clear
+/// `sim_cwd` so later relative redirects are judged conservatively.
+fn simulate_cd_arg(info: &mut AstWalkInfo, root: Option<&Path>, args: &[parser::Word]) {
+    if args.len() == 1 {
+        info.sim_cwd = root.map(|r| r.to_path_buf());
+    } else if args.len() == 2 {
+        if let Some(raw) = literal_argv_word(&args[1]) {
+            let p = normalize_windows_path(&raw);
+            let is_drive_relative = matches!(
+                p.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ) && !p.has_root();
+            if raw == "-" || is_drive_relative {
+                info.sim_cwd = None;
+            } else if let Some(ref cur) = info.sim_cwd {
+                let cand = resolve_arg_path(cur, &raw);
+                if let Some(r) = root {
+                    if let Ok(ok_dir) =
+                        check_path_within_root_access(r, &cand, PathAccess::Read)
+                    {
+                        if ok_dir.is_dir() {
+                            info.sim_cwd = canonicalize_clean(&ok_dir).ok();
+                        } else {
+                            info.sim_cwd = None;
+                        }
+                    } else {
+                        info.sim_cwd = None;
+                    }
+                } else {
+                    let next = if cand.is_dir() {
+                        canonicalize_clean(&cand).unwrap_or_else(|_| {
+                            std::path::absolute(&cand)
+                                .map(|abs| normalize_lexical_components(&abs))
+                                .unwrap_or_else(|_| normalize_lexical_components(&cand))
+                        })
+                    } else {
+                        std::path::absolute(&cand)
+                            .map(|abs| normalize_lexical_components(&abs))
+                            .unwrap_or_else(|_| normalize_lexical_components(&cand))
+                    };
+                    info.sim_cwd = Some(next);
+                }
+            }
+        } else {
+            info.sim_cwd = None;
+        }
+    } else {
+        info.sim_cwd = None;
+    }
+}
+
+fn check_export_pwd_under_root(
+    info: &mut AstWalkInfo,
+    args: &[parser::Word],
+) -> Result<(), String> {
+    for arg_w in args.iter().skip(1) {
+        if let Some(raw) = literal_word_text(arg_w) {
+            let var_name = raw.split('=').next().unwrap_or("");
+            if var_name.eq_ignore_ascii_case("PWD") {
+                return Err("[blocked by --root: cannot export PWD under --root]".to_string());
+            }
+        } else {
+            info.sim_cwd = None;
+        }
+    }
+    Ok(())
+}
+
+/// The `__fastsh_multiredir` wrapper hides the real command behind spec
+/// triples and a `--` separator. The AST walk still needs the inner
+/// command's effect on `sim_cwd` (and its builtin bookkeeping), or a
+/// wrapped `cd ..` would leave later relative redirects judged against
+/// the pre-cd directory while the runtime really chdir'ed. That mismatch
+/// would let a following plain input redirect (`cat <../secret`) escape
+/// `--root` unchecked, since plain input redirects have no runtime
+/// recheck. Dynamic or malformed inner commands clear `sim_cwd`, the
+/// same conservative answer as a plain dynamic `cd`.
+fn collect_multiredir_inner(
+    info: &mut AstWalkInfo,
+    root: Option<&Path>,
+    args: &[parser::Word],
+) -> Result<(), String> {
+    let mut idx = 1usize;
+    let sep = loop {
+        match args.get(idx).and_then(literal_word_text).as_deref() {
+            Some("--") => break idx,
+            _ => {
+                let fd_ok = matches!(
+                    args.get(idx).and_then(literal_word_text).as_deref(),
+                    Some("0" | "1" | "2" | "12" | "9")
+                );
+                let op_ok = matches!(
+                    args.get(idx + 1).and_then(literal_word_text).as_deref(),
+                    Some("o" | "a" | "i" | "d" | "u")
+                );
+                if !fd_ok || !op_ok || args.get(idx + 2).is_none() {
+                    info.sim_cwd = None;
+                    return Ok(());
+                }
+                idx += 3;
+            }
+        }
+    };
+    let inner = &args[sep + 1..];
+    let Some(first) = inner.first() else {
+        info.sim_cwd = None;
+        return Ok(());
+    };
+    let Some(inner_name) = literal_word_text(first) else {
+        info.sim_cwd = None;
+        return Ok(());
+    };
+    if inner_name == MULTI_REDIR_INTERNAL {
+        info.sim_cwd = None;
+        return Ok(());
+    }
+    if is_builtin_name(&inner_name) {
+        let lower = inner_name.to_ascii_lowercase();
+        info.used_builtins.insert(lower.clone());
+        if inner_name != lower {
+            info.builtin_aliases.insert(inner_name.clone());
+        }
+        if root.is_some() && lower == "export" {
+            check_export_pwd_under_root(info, inner)?;
+        } else if lower == "cd" {
+            simulate_cd_arg(info, root, inner);
+        }
+    }
+    Ok(())
+}
+
 fn collect_command(
     inner: &CommandInner,
     cwd: &Path,
@@ -4273,6 +4432,7 @@ fn collect_command(
                 if let Some(name) = literal_word_text(first) {
                     if name == MULTI_REDIR_INTERNAL {
                         info.has_builtin = true;
+                        collect_multiredir_inner(info, root, &simple.args)?;
                     } else if is_builtin_name(&name) {
                         let lower = name.to_ascii_lowercase();
                         info.used_builtins.insert(lower.clone());
@@ -4283,74 +4443,9 @@ fn collect_command(
                             info.builtin_aliases.insert(name.clone());
                         }
                         if root.is_some() && lower == "export" {
-                            for arg_w in simple.args.iter().skip(1) {
-                                if let Some(raw) = literal_word_text(arg_w) {
-                                    let var_name = raw.split('=').next().unwrap_or("");
-                                    if var_name.eq_ignore_ascii_case("PWD") {
-                                        return Err(
-                                            "[blocked by --root: cannot export PWD under --root]"
-                                                .to_string(),
-                                        );
-                                    }
-                                } else {
-                                    info.sim_cwd = None;
-                                }
-                            }
+                            check_export_pwd_under_root(info, &simple.args)?;
                         } else if lower == "cd" {
-                            if simple.args.len() == 1 {
-                                info.sim_cwd = root.map(|r| r.to_path_buf());
-                            } else if simple.args.len() == 2 {
-                                if let Some(raw) = literal_argv_word(&simple.args[1]) {
-                                    let p = normalize_windows_path(&raw);
-                                    let is_drive_relative = matches!(
-                                        p.components().next(),
-                                        Some(std::path::Component::Prefix(_))
-                                    ) && !p.has_root();
-                                    if raw == "-" || is_drive_relative {
-                                        info.sim_cwd = None;
-                                    } else if let Some(ref cur) = info.sim_cwd {
-                                        let cand = resolve_arg_path(cur, &raw);
-                                        if let Some(r) = root {
-                                            if let Ok(ok_dir) = check_path_within_root_access(
-                                                r,
-                                                &cand,
-                                                PathAccess::Read,
-                                            ) {
-                                                if ok_dir.is_dir() {
-                                                    info.sim_cwd = canonicalize_clean(&ok_dir).ok();
-                                                } else {
-                                                    info.sim_cwd = None;
-                                                }
-                                            } else {
-                                                info.sim_cwd = None;
-                                            }
-                                        } else {
-                                            let next = if cand.is_dir() {
-                                                canonicalize_clean(&cand).unwrap_or_else(|_| {
-                                                    std::path::absolute(&cand)
-                                                        .map(|abs| {
-                                                            normalize_lexical_components(&abs)
-                                                        })
-                                                        .unwrap_or_else(|_| {
-                                                            normalize_lexical_components(&cand)
-                                                        })
-                                                })
-                                            } else {
-                                                std::path::absolute(&cand)
-                                                    .map(|abs| normalize_lexical_components(&abs))
-                                                    .unwrap_or_else(|_| {
-                                                        normalize_lexical_components(&cand)
-                                                    })
-                                            };
-                                            info.sim_cwd = Some(next);
-                                        }
-                                    }
-                                } else {
-                                    info.sim_cwd = None;
-                                }
-                            } else {
-                                info.sim_cwd = None;
-                            }
+                            simulate_cd_arg(info, root, &simple.args);
                         }
                     } else if name == PARAM_EXEC_INTERNAL {
                         info.has_dynamic_command = true;
