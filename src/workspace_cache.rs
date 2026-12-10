@@ -961,6 +961,93 @@ impl WorkspaceCache {
         }
     }
 
+    /// External-process exit path: an unknown external may have written
+    /// anywhere under `path`. Instead of deleting every cached byte and tree
+    /// (which forced a full re-read and re-walk after even a no-op external
+    /// such as `py -c "print(1)"`), trust the directory watcher the same way
+    /// out-of-band edits are already trusted: while the external ran, the
+    /// watcher evicted the exact keys it changed (modified files, removed
+    /// prefixes) and bumped `tree_epoch` for structural events. What remains
+    /// here is closing the tail race where an event generated just before
+    /// process exit has not been applied yet:
+    ///
+    /// 1. Bump `mutation_seq` first, so a concurrent reader that snapshotted
+    ///    epochs before the exit cannot re-insert watched-tagged bytes read
+    ///    before the bump.
+    /// 2. Wait (bounded) for covering watchers to apply their pending
+    ///    batches: exit early when every watcher's `settled_seq` advances, or
+    ///    when both epoch counters stay stable for a short quiescence window
+    ///    (external made no detectable writes). Worst case is the deadline.
+    ///
+    /// Events the OS posts after the quiescence window are covered by the
+    /// same watcher latency the watched fast path already accepts for edits
+    /// made entirely outside fastsh. Built-in writes keep the synchronous
+    /// path in `invalidate_file_mutation`, which removes the mutated key
+    /// itself without relying on the watcher.
+    pub fn invalidate_tree_external(&self, path: &Path) {
+        if !self.is_enabled() {
+            return;
+        }
+        let canon = canonical_key(path);
+        let canon_k = lru_key(&canon);
+        let canon_clean = canon_k.trim_end_matches('\\');
+        let canon_slash = format!("{canon_clean}\\");
+        let mut settle_watchers: Vec<Arc<DirWatcher>> = Vec::new();
+        {
+            let watchers = self.watchers.read();
+            for wr in watchers.iter() {
+                if lkey_is_under(canon_clean, &wr.lkey, &wr.lkey_slash)
+                    || lkey_is_under(&wr.lkey, canon_clean, &canon_slash)
+                {
+                    wr.watcher.mutation_seq.fetch_add(1, Ordering::AcqRel);
+                    settle_watchers.push(wr.watcher.clone());
+                }
+            }
+        }
+        if settle_watchers.is_empty() {
+            return;
+        }
+        let settled_at_exit: Vec<u64> = settle_watchers
+            .iter()
+            .map(|dw| dw.settled_seq.load(Ordering::Acquire))
+            .collect();
+        let snapshot = |watchers: &[Arc<DirWatcher>]| -> Vec<(u64, u64)> {
+            watchers
+                .iter()
+                .map(|dw| {
+                    (
+                        dw.settled_seq.load(Ordering::Acquire),
+                        dw.mutation_seq.load(Ordering::Acquire),
+                    )
+                })
+                .collect()
+        };
+        let deadline = Instant::now() + Duration::from_millis(15);
+        let mut last_seen = snapshot(&settle_watchers);
+        let mut stable_since = Instant::now();
+        loop {
+            if settle_watchers
+                .iter()
+                .zip(&settled_at_exit)
+                .all(|(dw, t0)| dw.settled_seq.load(Ordering::Acquire) != *t0)
+            {
+                break;
+            }
+            let cur = snapshot(&settle_watchers);
+            let now = Instant::now();
+            if cur != last_seen {
+                last_seen = cur;
+                stable_since = now;
+            } else if stable_since.elapsed() >= Duration::from_millis(2) {
+                break;
+            }
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(250));
+        }
+    }
+
     /// Starts or attaches an active watcher before beginning a tree walk, capturing its epoch.
     pub fn begin_watched_walk(&self, root: &Path) -> Option<(Arc<DirWatcher>, u64)> {
         if !self.is_enabled() {
@@ -1603,21 +1690,43 @@ impl WorkspaceCache {
             }
         };
 
-        let mut file = fs::File::open(&canon)?;
-        let meta = file.metadata()?;
-        let (size, mtime_ns) = metadata_sig(&meta);
-
-        if let Some((0, _, cached_sz, cached_mt, is_bin, cached_bytes)) = unwatched_peek {
-            if cached_sz == size && cached_mt == mtime_ns && (!is_bin || !text_mode) {
+        // Unwatched entries are only served after a metadata signature
+        // check. Stat first so a verified hit avoids opening the file at all.
+        if let Some((0, _, cached_sz, cached_mt, is_bin, cached_bytes)) = &unwatched_peek {
+            let verified = fs::symlink_metadata(&canon).is_ok_and(|m| {
+                m.is_file()
+                    && !m.file_type().is_symlink()
+                    && (m.file_attributes() & 0x0400) == 0
+                    && metadata_sig(&m) == (*cached_sz, *cached_mt)
+            });
+            if verified && (!*is_bin || !text_mode) {
                 shard.lru.read().mark_referenced(&key);
                 shard.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(if is_bin {
+                // Signature matched disk, so re-promote to the covering
+                // watcher and restore the zero-syscall fast path.
+                if let (Some(dw), Some((wid, pre_reset, pre_mut))) = (&dw_opt, pre_tag) {
+                    if dw.is_unchanged(pre_reset, pre_mut) {
+                        shard.lru.write().insert(
+                            key.clone(),
+                            *cached_sz,
+                            *cached_mt,
+                            wid,
+                            pre_reset,
+                            cached_bytes.clone(),
+                        );
+                    }
+                }
+                return Ok(if *is_bin {
                     SearchReadResult::SkipBinary
                 } else {
-                    SearchReadResult::Bytes(cached_bytes)
+                    SearchReadResult::Bytes(cached_bytes.clone())
                 });
             }
         }
+
+        let mut file = fs::File::open(&canon)?;
+        let meta = file.metadata()?;
+        let (size, mtime_ns) = metadata_sig(&meta);
 
         shard.misses.fetch_add(1, Ordering::Relaxed);
         if size > MAX_SINGLE_CACHED_FILE_BYTES as u64 {
