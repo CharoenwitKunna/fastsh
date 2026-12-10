@@ -1804,6 +1804,7 @@ fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
     if moved_old {
         let _ = fs::remove_file(&old_exe);
     }
+    crate::update::cleanup_stale_exe_artifacts(target_exe);
     Ok(())
 }
 

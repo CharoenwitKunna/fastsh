@@ -1028,7 +1028,7 @@ pub(crate) fn split_for_bm25(text: &str, chunks: &[Chunk]) -> Vec<Chunk> {
                         level: c.level,
                         heading: c.heading.clone(),
                         breadcrumb: c.breadcrumb.clone(),
-                        preview: extract_preview(&text[bs..be], sub_start == 0 && !c.heading.is_empty()),
+                        preview: String::new(),
                         is_boilerplate: c.is_boilerplate,
                         has_code: c.has_code,
                         byte_start: bs,
@@ -1056,11 +1056,19 @@ fn is_stopword(t: &str) -> bool {
     STOPWORDS.contains(&t)
 }
 
-fn push_ident_parts(raw: &str, out: &mut Vec<String>) {
+fn for_each_ident_part(raw: &str, emit: &mut impl FnMut(&str)) {
+    // Fast path for plain lowercase ASCII words (zero allocation / zero clone).
+    if raw.is_ascii() && !raw.contains('_') && !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        if raw.len() >= 2 {
+            emit(raw);
+        }
+        return;
+    }
+
     let lower_full = raw.to_lowercase();
     let has_non_ascii = !raw.is_ascii();
     if lower_full.chars().count() >= 2 || has_non_ascii {
-        out.push(lower_full.clone());
+        emit(&lower_full);
     }
     if !raw.contains('_') && !raw.chars().any(|c| c.is_ascii_uppercase()) {
         return;
@@ -1068,11 +1076,11 @@ fn push_ident_parts(raw: &str, out: &mut Vec<String>) {
 
     let chars: Vec<char> = raw.chars().collect();
     let mut part = String::new();
-    let flush_part = |p: &mut String, out: &mut Vec<String>| {
+    let mut flush_part = |p: &mut String| {
         if !p.is_empty() {
             let lp = p.to_lowercase();
             if lp.chars().count() >= 2 && lp != lower_full {
-                out.push(lp);
+                emit(&lp);
             }
             p.clear();
         }
@@ -1080,7 +1088,7 @@ fn push_ident_parts(raw: &str, out: &mut Vec<String>) {
 
     for (idx, &ch) in chars.iter().enumerate() {
         if ch == '_' {
-            flush_part(&mut part, out);
+            flush_part(&mut part);
             continue;
         }
         if idx > 0 && !part.is_empty() {
@@ -1090,12 +1098,12 @@ fn push_ident_parts(raw: &str, out: &mut Vec<String>) {
                 || (prev.is_uppercase() && ch.is_uppercase() && next_lower)
                 || (prev.is_alphabetic() != ch.is_alphabetic());
             if camel_split {
-                flush_part(&mut part, out);
+                flush_part(&mut part);
             }
         }
         part.push(ch);
     }
-    flush_part(&mut part, out);
+    flush_part(&mut part);
 }
 
 fn is_cjk_char(ch: char) -> bool {
@@ -1111,59 +1119,66 @@ fn is_cjk_char(ch: char) -> bool {
     )
 }
 
-fn push_cjk_ngrams(cjk_run: &str, out: &mut Vec<String>) {
+fn for_each_cjk_ngram(cjk_run: &str, emit: &mut impl FnMut(&str)) {
     let chars: Vec<char> = cjk_run.chars().collect();
     if chars.is_empty() {
         return;
     }
+    let mut buf = String::with_capacity(8);
     for &c in &chars {
-        out.push(c.to_string());
+        buf.clear();
+        buf.push(c);
+        emit(&buf);
     }
     for pair in chars.windows(2) {
-        let mut bg = String::with_capacity(pair[0].len_utf8() + pair[1].len_utf8());
-        bg.push(pair[0]);
-        bg.push(pair[1]);
-        out.push(bg);
+        buf.clear();
+        buf.push(pair[0]);
+        buf.push(pair[1]);
+        emit(&buf);
     }
     if chars.len() >= 3 {
-        out.push(cjk_run.to_string());
+        emit(cjk_run);
+    }
+}
+
+fn for_each_bm25_token(text: &str, mut emit: impl FnMut(&str)) {
+    let mut run_start: Option<usize> = None;
+    let mut cjk_start: Option<usize> = None;
+    for (idx, ch) in text.char_indices() {
+        if is_cjk_char(ch) {
+            if let Some(s) = run_start.take() {
+                for_each_ident_part(&text[s..idx], &mut emit);
+            }
+            if cjk_start.is_none() {
+                cjk_start = Some(idx);
+            }
+        } else if ch.is_alphanumeric() || ch == '_' {
+            if let Some(s) = cjk_start.take() {
+                for_each_cjk_ngram(&text[s..idx], &mut emit);
+            }
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+        } else {
+            if let Some(s) = run_start.take() {
+                for_each_ident_part(&text[s..idx], &mut emit);
+            }
+            if let Some(s) = cjk_start.take() {
+                for_each_cjk_ngram(&text[s..idx], &mut emit);
+            }
+        }
+    }
+    if let Some(s) = run_start {
+        for_each_ident_part(&text[s..], &mut emit);
+    }
+    if let Some(s) = cjk_start {
+        for_each_cjk_ngram(&text[s..], &mut emit);
     }
 }
 
 pub(crate) fn tokenize_bm25(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
-    let mut run = String::new();
-    let mut cjk_run = String::new();
-    for ch in text.chars() {
-        if is_cjk_char(ch) {
-            if !run.is_empty() {
-                push_ident_parts(&run, &mut tokens);
-                run.clear();
-            }
-            cjk_run.push(ch);
-        } else if ch.is_alphanumeric() || ch == '_' {
-            if !cjk_run.is_empty() {
-                push_cjk_ngrams(&cjk_run, &mut tokens);
-                cjk_run.clear();
-            }
-            run.push(ch);
-        } else {
-            if !run.is_empty() {
-                push_ident_parts(&run, &mut tokens);
-                run.clear();
-            }
-            if !cjk_run.is_empty() {
-                push_cjk_ngrams(&cjk_run, &mut tokens);
-                cjk_run.clear();
-            }
-        }
-    }
-    if !run.is_empty() {
-        push_ident_parts(&run, &mut tokens);
-    }
-    if !cjk_run.is_empty() {
-        push_cjk_ngrams(&cjk_run, &mut tokens);
-    }
+    for_each_bm25_token(text, |tok| tokens.push(tok.to_string()));
     tokens
 }
 
@@ -1308,40 +1323,65 @@ pub(crate) fn extract_query_chunks(
     }
 
     let n_docs = sub_chunks.len() as f64;
-    let mut chunk_tfs: Vec<(HashMap<String, f64>, usize)> = Vec::with_capacity(sub_chunks.len());
-    let mut df: HashMap<String, usize> = HashMap::new();
+    let k_terms = terms.len();
+    let term_index: HashMap<&str, usize> = terms
+        .iter()
+        .enumerate()
+        .map(|(i, t)| (t.as_str(), i))
+        .collect();
+    // Sparse query-only BM25 accumulator: O(k + total_hits) memory, zero per-chunk HashMaps,
+    // and bit-exact floating-point parity with full-vocab BM25.
+    let mut chunk_hits: Vec<(Vec<(usize, f64)>, usize)> = Vec::with_capacity(sub_chunks.len());
+    let mut df: Vec<usize> = vec![0; k_terms];
+    let mut scratch_tf: Vec<f64> = vec![0.0; k_terms];
+    let mut touched: Vec<usize> = Vec::new();
     let mut total_len = 0usize;
 
     for c in &sub_chunks {
-        let mut counts: HashMap<String, f64> = HashMap::new();
-        let body_toks = tokenize_bm25(&text[c.byte_start..c.byte_end]);
-        let doc_len = body_toks.len().max(1);
-        total_len += doc_len;
-        for tok in body_toks {
-            *counts.entry(tok).or_insert(0.0) += 1.0;
-        }
-        if !c.breadcrumb.is_empty() {
-            for tok in tokenize_bm25(&c.breadcrumb) {
-                *counts.entry(tok).or_insert(0.0) += 2.5;
+        let mut body_count = 0usize;
+        for_each_bm25_token(&text[c.byte_start..c.byte_end], |tok| {
+            body_count += 1;
+            if let Some(&ti) = term_index.get(tok) {
+                if scratch_tf[ti] == 0.0 {
+                    touched.push(ti);
+                }
+                scratch_tf[ti] += 1.0;
             }
+        });
+        let doc_len = body_count.max(1);
+        total_len += doc_len;
+        if !c.breadcrumb.is_empty() {
+            for_each_bm25_token(&c.breadcrumb, |tok| {
+                if let Some(&ti) = term_index.get(tok) {
+                    if scratch_tf[ti] == 0.0 {
+                        touched.push(ti);
+                    }
+                    scratch_tf[ti] += 2.5;
+                }
+            });
         }
-        for term in counts.keys() {
-            *df.entry(term.clone()).or_insert(0) += 1;
+        // Sort touched indices so f64 summation matches original `for term in &terms` order.
+        touched.sort_unstable();
+        let mut sparse = Vec::with_capacity(touched.len());
+        for ti in touched.drain(..) {
+            df[ti] += 1;
+            sparse.push((ti, scratch_tf[ti]));
+            scratch_tf[ti] = 0.0;
         }
-        chunk_tfs.push((counts, doc_len));
+        chunk_hits.push((sparse, doc_len));
     }
 
     let avg_len = (total_len as f64 / n_docs).max(1.0);
     let q_low = query.trim().to_lowercase();
     let mut scored: Vec<(usize, f64)> = Vec::with_capacity(sub_chunks.len());
 
-    for (idx, (counts, doc_len)) in chunk_tfs.iter().enumerate() {
+    for (idx, (sparse, doc_len)) in chunk_hits.iter().enumerate() {
+        if sparse.is_empty() {
+            continue;
+        }
         let mut score = 0.0f64;
-        for term in &terms {
-            let Some(&tf) = counts.get(term) else {
-                continue;
-            };
-            let term_df = df.get(term).copied().unwrap_or(1) as f64;
+        for &(ti, tf) in sparse {
+            let term_df = df[ti].max(1) as f64;
             let idf = ((n_docs - term_df + 0.5) / (term_df + 0.5) + 1.0).ln().max(0.1);
             let k1 = 1.2;
             let b = 0.75;
@@ -3402,5 +3442,25 @@ mod tests {
             let t = truncate_diag_line_utf8(diag, cap);
             assert!(t.len() <= cap, "diag line exceeded {cap}B: {} ({t:?})", t.len());
         }
+    }
+
+    #[test]
+    fn sparse_bm25_handles_large_queries_and_ranks_exact_hit_first() {
+        let mut doc = String::new();
+        for i in 0..80 {
+            doc.push_str(&format!(
+                "## Section {i}\nOrdinary paragraph text for chapter {i} with unrelated words.\n\n"
+            ));
+        }
+        doc.push_str("## Target Section\nThe needle_alpha_token and needle_beta_token live here.\n\n");
+        let wide_query = format!(
+            "needle_alpha_token needle_beta_token {}",
+            (0..200).map(|i| format!("fillerterm{i}")).collect::<Vec<_>>().join(" ")
+        );
+        let out = extract_query_chunks(&doc, &wide_query, 1_500, Some("md"), 0, &JumpHint::None);
+        assert!(
+            out.contains("Target Section") && out.contains("needle_alpha_token"),
+            "sparse BM25 missed target chunk: {out}"
+        );
     }
 }

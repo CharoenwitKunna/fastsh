@@ -14,6 +14,7 @@ mod runner_win;
 mod session;
 mod shell;
 mod ui;
+mod update;
 mod web;
 mod workspace_cache;
 
@@ -132,6 +133,12 @@ enum Commands {
         /// Open in regular browser tab instead of compact app window
         #[arg(long)]
         browser: bool,
+    },
+    /// Check for or install the latest verified GitHub release of fastsh
+    Update {
+        /// Only check whether a newer release is available without modifying the binary
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -974,6 +981,13 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Commands::Ui { port, no_open, browser } => {
             ui::run_ui_server(port, no_open, browser, None)?;
         }
+        Commands::Update { check } => match update::run_update(check).await {
+            Ok(msg) => print!("{msg}"),
+            Err(e) => {
+                eprintln!("update error: {e}");
+                std::process::exit(1);
+            }
+        },
     }
 
     Ok(())

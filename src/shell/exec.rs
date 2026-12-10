@@ -878,7 +878,7 @@ fn d_fetch(
     _n: &str,
     args: &[String],
     cwd: &Path,
-    _env: &HashMap<OsString, OsString>,
+    env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
@@ -891,7 +891,11 @@ fn d_fetch(
         }
     };
     let out_saved = opts.out_file.clone();
-    let res = block_on_tokio_future(web::fetch_url_with_root(opts, ctx.root.as_deref()));
+    let res = block_on_tokio_future(web::fetch_url_with_root_env(
+        opts,
+        ctx.root.as_deref(),
+        Some(env),
+    ));
     if let Some(p) = out_saved {
         if res.exit_code == 0 {
             workspace_cache::global().invalidate_file_mutation(&p, true);
@@ -3232,7 +3236,8 @@ impl ShellCommand for FetchCommand {
             };
 
             let out_saved = opts.out_file.clone();
-            let res = web::fetch_url_with_root(opts, ctx.root.as_deref()).await;
+            let env = context.state.env_vars().clone();
+            let res = web::fetch_url_with_root_env(opts, ctx.root.as_deref(), Some(&env)).await;
             if let Some(p) = out_saved {
                 if res.exit_code == 0 {
                     workspace_cache::global().invalidate_file_mutation(&p, true);
