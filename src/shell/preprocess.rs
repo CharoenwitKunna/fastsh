@@ -4401,11 +4401,15 @@ fn multiredir_spec_target_openable(
 /// outside-root spec target, on a malformed spec (including a literal
 /// `--` target, which desyncs the runtime separator search), or on a
 /// spec target that cannot be opened, in all cases before dispatching.
-/// Simulating through any of those would misjudge a `;`-separated
-/// follow-on relative redirect, since the real cwd did not move. Spec
-/// output/input targets are therefore root-checked and openability-
-/// checked here against the pre-inner `sim_cwd`, mirroring plain
-/// redirects, and non-producer fd/op pairings count as malformed.
+/// Spec output/input targets are therefore root-checked and
+/// openability-checked here against the pre-inner `sim_cwd`, mirroring
+/// plain redirects, and non-producer fd/op pairings count as
+/// malformed. When dispatch looks implausible at walk time for a
+/// literal `cd`, the simulation is skipped and `sim_cwd` is cleared
+/// rather than left unchanged: an earlier command in the same string
+/// may create the target and dispatch for real, so leaving the pre-cd
+/// directory in place would misjudge a `;`-separated follow-on
+/// relative redirect. Clearing fails closed, like a dynamic `cd`.
 fn collect_multiredir_inner(
     info: &mut AstWalkInfo,
     root: Option<&Path>,
@@ -4487,7 +4491,8 @@ fn collect_multiredir_inner(
     // target that cannot be opened (missing parent directory for an
     // output, missing file for an input) also means the inner command
     // never runs. Only simulate its cwd effect when every target looks
-    // openable against the pre-inner cwd.
+    // openable against the pre-inner cwd; when it does not, clear
+    // sim_cwd for a literal cd (see the branch below).
     let dispatch_plausible = specs.iter().all(|(_, op, tidx)| {
         if !matches!(op.as_str(), "o" | "a" | "i") {
             return true;
@@ -4529,8 +4534,19 @@ fn collect_multiredir_inner(
         }
         if root.is_some() && lower == "export" {
             check_export_pwd_under_root(info, inner)?;
-        } else if lower == "cd" && dispatch_plausible {
-            simulate_cd_arg(info, root, inner);
+        } else if lower == "cd" {
+            if dispatch_plausible {
+                simulate_cd_arg(info, root, inner);
+            } else {
+                // Implausible at walk time does not prove the runtime
+                // will reject a spec: an earlier command in the same
+                // string may create the target (touch/mkdir), in which
+                // case the cd really dispatches. Clearing sim_cwd fails
+                // closed for follow-on relative redirects either way,
+                // like a dynamic cd, instead of leaving the pre-cd
+                // directory in place for them to be judged against.
+                info.sim_cwd = None;
+            }
         }
     }
     Ok(())

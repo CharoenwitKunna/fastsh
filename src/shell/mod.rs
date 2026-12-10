@@ -3519,6 +3519,44 @@ mod tests {
         );
         assert!(!r.stdout.contains("TOPSECRET"), "stdout: {}", r.stdout);
 
+        // A target created by an earlier command in the same string
+        // looks unopenable at walk time but opens fine at runtime, so
+        // the wrapped cd really dispatches. Implausible dispatch must
+        // clear the simulated cwd (fail closed), not leave it at the
+        // pre-cd directory for the follow-on redirect to be judged
+        // against.
+        let r = run_command_with_root(
+            "touch x; cd .. <x >o.txt 2>e.txt; cat <../secret.txt",
+            Some(&sub_s),
+            None,
+            Some(&root_clean),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(
+            r.stderr.contains("[blocked by --root"),
+            "stderr: {}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("TOPSECRET"), "stdout: {}", r.stdout);
+
+        let r = run_command_with_root(
+            "mkdir nope; cd .. >nope/out.txt 2>err.txt; cat <../secret.txt",
+            Some(&sub_s),
+            None,
+            Some(&root_clean),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(
+            r.stderr.contains("[blocked by --root"),
+            "stderr: {}",
+            r.stderr
+        );
+        assert!(!r.stdout.contains("TOPSECRET"), "stdout: {}", r.stdout);
+
         // Hand-typed wrapper invocation with a non-producer pairing
         // (`1 i`): the `i` op ignores fd at runtime and dispatches, so
         // a dynamic inner name must still register the guarded
