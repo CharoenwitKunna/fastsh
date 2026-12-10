@@ -6,7 +6,8 @@ use std::time::{Instant, SystemTime};
 use serde_json::{json, Map, Value};
 
 use crate::agents::{
-    AgentHookKind, ConfigKindSpec, DetectMode, HomeBase, JsonServerShape, RuleFormat, AGENTS,
+    AgentHookKind, ConfigKindSpec, DetectMode, HomeBase, JsonServerShape, RuleFormat, RuleNaming,
+    AGENTS,
 };
 
 pub(crate) fn env_flag_str_enabled(v: &str) -> bool {
@@ -47,6 +48,26 @@ pub struct HomePaths {
     pub pi_agent_home: PathBuf,
     /// Oh-My-Pi agent directory: `PI_CONFIG_DIR` (default `.omp`) + optional `OMP_PROFILE` -> `.../agent`.
     pub omp_agent_home: PathBuf,
+    /// OpenClaw state directory: `OPENCLAW_STATE_DIR` (with `~` expansion), else
+    /// `<OPENCLAW_HOME|%USERPROFILE%>\.openclaw-<OPENCLAW_PROFILE>` for a named profile, else `...\.openclaw`.
+    pub openclaw_home: PathBuf,
+    /// OpenClaw workspace (holds `AGENTS.md`): `OPENCLAW_WORKSPACE_DIR` (used verbatim, no `~` expansion,
+    /// matching OpenClaw), else `<openclaw_home>\workspace`.
+    pub openclaw_workspace: PathBuf,
+    /// Explicit OpenClaw config file from `OPENCLAW_CONFIG_PATH` (with `~` expansion); `None` uses
+    /// `<openclaw_home>\openclaw.json`.
+    pub openclaw_config_path: Option<PathBuf>,
+    /// MiniMax Code data directory: `MINIMAX_DATA_DIR` > `MAVIS_DATA_DIR` (with `~` expansion), else
+    /// `%USERPROFILE%\.minimax-<MINIMAX_PROFILE>` for a named profile, else `%USERPROFILE%\.minimax`.
+    pub minimax_home: PathBuf,
+    /// Kimi Code directory: `KIMI_CODE_HOME` (with `~` expansion), else `%USERPROFILE%\.kimi-code`.
+    pub kimi_code_home: PathBuf,
+    /// Copilot CLI directory: `COPILOT_HOME` (with `~` expansion), else `%USERPROFILE%\.copilot`.
+    pub copilot_home: PathBuf,
+    /// CodeBuddy directory: `CODEBUDDY_CONFIG_DIR` (with `~` expansion), else `%USERPROFILE%\.codebuddy`.
+    pub codebuddy_home: PathBuf,
+    /// Qoder CLI directory: `QODER_CONFIG_DIR` (with `~` expansion), else `%USERPROFILE%\.qoder`.
+    pub qoder_home: PathBuf,
     /// Optional explicit DSH profile name (`DSH_PROFILE` or `--profile <name>`).
     pub dsh_profile: Option<String>,
 }
@@ -213,10 +234,65 @@ fn resolve_omp_agent_home(
     }
 }
 
-fn resolve_codex_home(user_profile: &Path, codex_home_env: Option<&str>) -> PathBuf {
-    codex_home_env
+fn resolve_env_home(user_profile: &Path, env_val: Option<&str>, default_dir: &str) -> PathBuf {
+    env_val
         .and_then(|v| expand_tilde_env(v, user_profile))
-        .unwrap_or_else(|| user_profile.join(".codex"))
+        .unwrap_or_else(|| user_profile.join(default_dir))
+}
+
+fn resolve_codex_home(user_profile: &Path, codex_home_env: Option<&str>) -> PathBuf {
+    resolve_env_home(user_profile, codex_home_env, ".codex")
+}
+
+/// Validates a named profile used as a directory suffix (`.openclaw-<p>`, `.minimax-<p>`).
+/// Returns `None` for empty, `default`, or path-unsafe names so the unsuffixed default is used.
+fn named_profile_suffix(raw: Option<&str>) -> Option<String> {
+    raw.and_then(validate_dsh_profile_name)
+        .filter(|p| !p.eq_ignore_ascii_case("default"))
+}
+
+fn resolve_openclaw_home(
+    user_profile: &Path,
+    openclaw_home_env: Option<&str>,
+    state_dir_env: Option<&str>,
+    profile_env: Option<&str>,
+) -> PathBuf {
+    if let Some(p) = state_dir_env.and_then(|v| expand_tilde_env(v, user_profile)) {
+        return p;
+    }
+    let home = openclaw_home_env
+        .and_then(|v| expand_tilde_env(v, user_profile))
+        .unwrap_or_else(|| user_profile.to_path_buf());
+    match named_profile_suffix(profile_env) {
+        Some(profile) => home.join(format!(".openclaw-{profile}")),
+        None => home.join(".openclaw"),
+    }
+}
+
+fn resolve_openclaw_workspace(state_dir: &Path, workspace_env: Option<&str>) -> PathBuf {
+    workspace_env
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_dir.join("workspace"))
+}
+
+fn resolve_minimax_home(
+    user_profile: &Path,
+    data_dir_env: Option<&str>,
+    mavis_data_dir_env: Option<&str>,
+    profile_env: Option<&str>,
+) -> PathBuf {
+    if let Some(p) = data_dir_env
+        .and_then(|v| expand_tilde_env(v, user_profile))
+        .or_else(|| mavis_data_dir_env.and_then(|v| expand_tilde_env(v, user_profile)))
+    {
+        return p;
+    }
+    match named_profile_suffix(profile_env) {
+        Some(profile) => user_profile.join(format!(".minimax-{profile}")),
+        None => user_profile.join(".minimax"),
+    }
 }
 
 /// Returns `(claude_json_dir, claude_config_dir)`.
@@ -293,6 +369,45 @@ impl HomePaths {
             pi_config_dir.as_deref(),
             omp_profile.as_deref(),
         );
+        let openclaw_home = resolve_openclaw_home(
+            &user_profile,
+            std::env::var("OPENCLAW_HOME").ok().as_deref(),
+            std::env::var("OPENCLAW_STATE_DIR").ok().as_deref(),
+            std::env::var("OPENCLAW_PROFILE").ok().as_deref(),
+        );
+        let openclaw_workspace = resolve_openclaw_workspace(
+            &openclaw_home,
+            std::env::var("OPENCLAW_WORKSPACE_DIR").ok().as_deref(),
+        );
+        let openclaw_config_path = std::env::var("OPENCLAW_CONFIG_PATH")
+            .ok()
+            .and_then(|v| expand_tilde_env(&v, &user_profile));
+        let minimax_home = resolve_minimax_home(
+            &user_profile,
+            std::env::var("MINIMAX_DATA_DIR").ok().as_deref(),
+            std::env::var("MAVIS_DATA_DIR").ok().as_deref(),
+            std::env::var("MINIMAX_PROFILE").ok().as_deref(),
+        );
+        let kimi_code_home = resolve_env_home(
+            &user_profile,
+            std::env::var("KIMI_CODE_HOME").ok().as_deref(),
+            ".kimi-code",
+        );
+        let copilot_home = resolve_env_home(
+            &user_profile,
+            std::env::var("COPILOT_HOME").ok().as_deref(),
+            ".copilot",
+        );
+        let codebuddy_home = resolve_env_home(
+            &user_profile,
+            std::env::var("CODEBUDDY_CONFIG_DIR").ok().as_deref(),
+            ".codebuddy",
+        );
+        let qoder_home = resolve_env_home(
+            &user_profile,
+            std::env::var("QODER_CONFIG_DIR").ok().as_deref(),
+            ".qoder",
+        );
         let dsh_profile = std::env::var("DSH_PROFILE")
             .ok()
             .and_then(|v| validate_dsh_profile_name(&v));
@@ -307,6 +422,14 @@ impl HomePaths {
             claude_config_dir,
             pi_agent_home,
             omp_agent_home,
+            openclaw_home,
+            openclaw_workspace,
+            openclaw_config_path,
+            minimax_home,
+            kimi_code_home,
+            copilot_home,
+            codebuddy_home,
+            qoder_home,
             dsh_profile,
         })
     }
@@ -322,6 +445,21 @@ impl HomePaths {
             HomeBase::ClaudeConfigDir => &self.claude_config_dir,
             HomeBase::PiAgentHome => &self.pi_agent_home,
             HomeBase::OmpAgentHome => &self.omp_agent_home,
+            HomeBase::OpenClawHome => &self.openclaw_home,
+            HomeBase::OpenClawWorkspace => &self.openclaw_workspace,
+            HomeBase::MinimaxHome => &self.minimax_home,
+            HomeBase::KimiCodeHome => &self.kimi_code_home,
+            HomeBase::CopilotHome => &self.copilot_home,
+            HomeBase::CodeBuddyHome => &self.codebuddy_home,
+            HomeBase::QoderHome => &self.qoder_home,
+        }
+    }
+
+    /// Explicit config-file override for a home base (currently only `OPENCLAW_CONFIG_PATH`).
+    fn config_file_override(&self, base: HomeBase) -> Option<&Path> {
+        match base {
+            HomeBase::OpenClawHome => self.openclaw_config_path.as_deref(),
+            _ => None,
         }
     }
 
@@ -345,14 +483,31 @@ struct AgentTarget {
     kind: ConfigKindSpec,
 }
 
-fn resolve_config_file(dir: &Path, file_name: &str, preferred_alt: Option<&str>) -> PathBuf {
+/// Picks `preferred_alt` if it exists, else `file_name` if it exists, else `legacy` if it exists,
+/// else `file_name` (new configs are always created under `file_name`).
+fn resolve_config_file(
+    dir: &Path,
+    file_name: &str,
+    preferred_alt: Option<&str>,
+    legacy: Option<&str>,
+) -> PathBuf {
     if let Some(alt) = preferred_alt {
         let alt_path = dir.join(alt);
         if alt_path.is_file() {
             return alt_path;
         }
     }
-    dir.join(file_name)
+    let primary = dir.join(file_name);
+    if primary.is_file() {
+        return primary;
+    }
+    if let Some(legacy) = legacy {
+        let legacy_path = dir.join(legacy);
+        if legacy_path.is_file() {
+            return legacy_path;
+        }
+    }
+    primary
 }
 
 fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
@@ -428,7 +583,12 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
             }
             DetectMode::FileOnly => {
                 let cfg_dir = homes.join_rel(cfg.base, cfg.rel_dir);
-                let cfg_path = resolve_config_file(&cfg_dir, cfg.file_name, cfg.preferred_alt_file_name);
+                let cfg_path = resolve_config_file(
+                    &cfg_dir,
+                    cfg.file_name,
+                    cfg.preferred_alt_file_name,
+                    cfg.legacy_file_name,
+                );
                 targets.push(AgentTarget {
                     id: spec.id,
                     canonical_name: spec.display_name,
@@ -445,7 +605,15 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
                     .detect_rel_dir
                     .map(|segs| homes.join_rel(cfg.base, segs))
                     .unwrap_or_else(|| cfg_dir.clone());
-                let cfg_path = resolve_config_file(&cfg_dir, cfg.file_name, cfg.preferred_alt_file_name);
+                let cfg_path = match homes.config_file_override(cfg.base) {
+                    Some(p) => p.to_path_buf(),
+                    None => resolve_config_file(
+                        &cfg_dir,
+                        cfg.file_name,
+                        cfg.preferred_alt_file_name,
+                        cfg.legacy_file_name,
+                    ),
+                };
                 targets.push(AgentTarget {
                     id: spec.id,
                     canonical_name: spec.display_name,
@@ -464,7 +632,7 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
 
 fn render_rule_content(
     always_on_frontmatter: bool,
-    mcp_prefixed: bool,
+    naming: RuleNaming,
     include_allow_shell: bool,
 ) -> String {
     let mut out = String::new();
@@ -473,27 +641,31 @@ fn render_rule_content(
             "---\ntrigger: always_on\ndescription: \"Task-based Windows command, search, and web doc routing via fastsh MCP.\"\n---\n\n",
         );
     }
-    let (tools_list, batch_name, session_name, native_list) = if mcp_prefixed {
-        (
-            "`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`",
-            "`mcp__fastsh__run_batch`",
-            "`mcp__fastsh__session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
-            "built-in `bash`/`powershell`/`pwsh`",
-        )
-    } else if always_on_frontmatter {
-        (
+    let (tools_list, batch_name, session_name, native_list) = match naming {
+        RuleNaming::AntigravityCallMcp => (
             "`call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`",
             "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"run_batch\")`",
             "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"session\", Arguments={action:\"start\", wait_for:\"READY\"|\"port:3000\"})`",
             "PowerShell (`run_command`)",
-        )
-    } else {
-        (
+        ),
+        RuleNaming::DoubleUnderscore => (
+            "`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`",
+            "`mcp__fastsh__run_batch`",
+            "`mcp__fastsh__session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
+            "built-in `bash`/`powershell`/`pwsh`",
+        ),
+        RuleNaming::Omp => (
+            "`mcp__fastsh_run`, `mcp__fastsh_run_batch`, `mcp__fastsh_session`",
+            "`mcp__fastsh_run_batch`",
+            "`mcp__fastsh_session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
+            "the built-in `bash` tool",
+        ),
+        RuleNaming::Plain => (
             "`run`, `run_batch`, `session`",
             "`fastsh/run_batch`",
             "`session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
             "PowerShell or Bash",
-        )
+        ),
     };
     out.push_str("# fastsh Usage (Windows)\n");
     out.push_str(&format!(
@@ -517,9 +689,9 @@ fn render_rule_content(
     out.push_str(
         "- If `fastsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n",
     );
-    if always_on_frontmatter {
+    if naming == RuleNaming::AntigravityCallMcp {
         out.push_str(
-            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` (or `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\" run \"<cmd>\"`) instead of writing raw PowerShell.\n",
+            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`) instead of writing raw PowerShell.\n",
         );
     }
     if include_allow_shell {
@@ -628,10 +800,84 @@ export default function fastshGuard(pi: PiApi) {
 }
 "##;
 
+const OMP_GUARD_TS: &str = r##"// Managed by fastsh (`fastsh install --with-rules`). Remove with `fastsh uninstall`.
+// Oh-My-Pi variant: OMP's MCP bridge names tools `mcp__fastsh_run` (single underscore), and its
+// built-in `bash` tool owns capabilities fastsh cannot express (pty sessions, managed services,
+// notify subscriptions, internal `scheme://` paths) that must stay reachable.
+type OmpApi = {
+  on(event: "tool_call", handler: (event: { toolName?: string; input?: Record<string, unknown> }) => unknown): void;
+  getActiveTools?: () => string[];
+  getAllTools?: () => Array<{ name: string }>;
+};
+
+const SHELL_TOOLS = ["bash", "powershell", "pwsh"];
+// OMP mints MCP tool names as `mcp__<server>_<tool>`; accept any underscore run so both the OMP
+// form (`mcp__fastsh_run`) and the Pi-style legacy form (`mcp__fastsh__run`) match.
+const FASTSH_RUN_RE = /^mcp_+fastsh_+run$/;
+const ALLOW_TOKENS = [
+  "# allow-shell",
+  "fastsh_allow_shell",
+  "fastsh.exe",
+  "fastsh-windows",
+  "fastsh install",
+  "fastsh uninstall",
+  // OMP internal URL schemes resolved by the embedded shell; fastsh cannot serve these.
+  "local://",
+  "proc://",
+  "skill://",
+  "attachment://",
+];
+
+function envFlagEnabled(name: string): boolean {
+  const v = (process.env[name] ?? "").trim().toLowerCase();
+  return Boolean(v && v !== "0" && v !== "false" && v !== "no" && v !== "off");
+}
+
+function fastshActive(omp: OmpApi): boolean {
+  try {
+    if (typeof omp.getActiveTools === "function") {
+      return omp.getActiveTools().some((name) => FASTSH_RUN_RE.test(name));
+    }
+    return typeof omp.getAllTools === "function"
+      && omp.getAllTools().some((tool) => FASTSH_RUN_RE.test(tool.name));
+  } catch {
+    return false;
+  }
+}
+
+export default function fastshGuard(omp: OmpApi) {
+  omp.on("tool_call", (event) => {
+    if (!event.toolName || !SHELL_TOOLS.includes(event.toolName)) return;
+    if (envFlagEnabled("FASTSH_DISABLE_HOOK")) return;
+    if (!fastshActive(omp)) return;
+    const input = event.input ?? {};
+    if (input.run_in_background || input.runInBackground) return;
+    if (input.pty === true) return;
+    if (typeof input.notify === "string" && input.notify.trim()) return;
+    if (
+      input.launch
+      && typeof input.launch === "object"
+      && (input.launch as { enabled?: unknown }).enabled
+    ) {
+      return;
+    }
+    if (typeof input.name === "string" && input.name.trim()) return;
+    const cmd = String(input.command ?? input.cmd ?? "").trim();
+    if (!cmd) return;
+    const low = cmd.toLowerCase();
+    if (ALLOW_TOKENS.some((token) => low.includes(token))) return;
+    return {
+      block: true,
+      reason:
+        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh_run`, `mcp__fastsh_run_batch`, or `mcp__fastsh_session`) instead of the built-in `bash` tool. Include `# allow-shell` only for interactive TTY sessions or internal `scheme://` paths fastsh cannot handle.",
+    };
+  });
+}
+"##;
+
 const NATIVE_SHELL_ALLOW_TOKENS: &[&str] = &[
     "# allow-shell",
     "fastsh_allow_shell",
-    "antigravity_",
     "fastsh.exe",
     "fastsh-windows",
     "fastsh install",
@@ -669,10 +915,18 @@ fn deny_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => serde_json::to_string(&json!({
             "decision": "deny",
-            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` (or `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\" run \"<cmd>\"`). Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required."
+            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`). Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required."
         }))
         .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
-        HookHost::ClaudeCode | HookHost::Zcode => serde_json::to_string(&json!({
+        HookHost::ClaudeCode => serde_json::to_string(&json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in Bash/PowerShell. Include `# allow-shell` only if an interactive TTY is strictly required."
+            }
+        }))
+        .unwrap_or_else(|_| "{}".to_string()),
+        HookHost::Zcode => serde_json::to_string(&json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
@@ -703,22 +957,226 @@ fn is_hook_host_configured(host: HookHost, homes: &HomePaths) -> bool {
         .any(|t| t.id == target_id && t.detected && is_target_configured(&t))
 }
 
-fn is_direct_fastsh_cli_invocation(low: &str) -> bool {
-    let s = low.strip_prefix('&').map(str::trim_start).unwrap_or(low);
-    let rest = s
-        .strip_prefix("fastsh")
-        .or_else(|| s.strip_prefix("\"fastsh\""))
-        .or_else(|| s.strip_prefix("'fastsh'"));
-    matches!(rest.and_then(|r| r.as_bytes().first()), Some(b' ' | b'\t'))
+/// PowerShell 5.1 treats Unicode curly quotes (`\u{2018}..=\u{201F}`) as string delimiters
+/// and Unicode dashes (`\u{2013}..=\u{2015}`) as `-` option/stop-parsing (`--%`) prefixes.
+fn is_ps_ambiguous_unicode(c: char) -> bool {
+    matches!(c, '\u{2018}'..='\u{201F}' | '\u{2013}'..='\u{2015}')
 }
 
-fn should_allow_native_shell(cmd: &str, is_daemon: bool) -> bool {
+/// Strips a single leading PowerShell single-quoted literal (`'...'` with `''` escaping,
+/// or `@'[ \t]*\r?\n...` terminated by the first column-0 `'@` after `\n` or bare `\r`)
+/// and returns the remaining slice immediately after the closing delimiter.
+/// Fail-closed: rejects double-quoted literals (`"..."` / `@"..."@`), Unicode smart quotes
+/// (`\u{2018}`..=`\u{201F}`), non-whitespace after `@'` before newline, and unclosed literals.
+fn strip_ps_single_quoted_literal(s: &str) -> Option<&str> {
+    if let Some(after_open) = s.strip_prefix("@'") {
+        let ws_end = after_open
+            .bytes()
+            .position(|b| !matches!(b, b' ' | b'\t'))?;
+        let after_ws = &after_open[ws_end..];
+        let body = after_ws
+            .strip_prefix("\r\n")
+            .or_else(|| after_ws.strip_prefix('\n'))?;
+        let bytes = body.as_bytes();
+        let mut at_line_start = true;
+        let mut i = 0;
+        while i < bytes.len() {
+            if at_line_start && bytes[i..].starts_with(b"'@") {
+                if body[..i].chars().any(|c| matches!(c, '\u{2018}'..='\u{201F}')) {
+                    return None;
+                }
+                return Some(&body[i + 2..]);
+            }
+            match bytes[i] {
+                b'\n' | b'\r' => at_line_start = true,
+                _ => at_line_start = false,
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    if let Some(after_open) = s.strip_prefix('\'') {
+        let bytes = after_open.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                if after_open[..i]
+                    .chars()
+                    .any(|c| matches!(c, '\u{2018}'..='\u{201F}'))
+                {
+                    return None;
+                }
+                return Some(&after_open[i + 1..]);
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    None
+}
+
+/// Verifies that `rhs` is a single clean direct `fastsh` CLI invocation with no chained commands,
+/// pipelines, redirections, subexpressions, stop-parsing tokens (`--%`), backticks, or PowerShell
+/// ambiguous Unicode quotes/dashes.
+fn is_clean_fastsh_cli_rhs(rhs: &str) -> bool {
+    if rhs.chars().any(is_ps_ambiguous_unicode) {
+        return false;
+    }
+    let body = match rhs.strip_prefix('&') {
+        Some(after_amp) => {
+            let trimmed = after_amp.trim_start_matches([' ', '\t']);
+            if trimmed.starts_with('&') {
+                return false;
+            }
+            trimmed
+        }
+        None => rhs,
+    };
+    let after_bin = body
+        .strip_prefix("fastsh")
+        .or_else(|| body.strip_prefix("\"fastsh\""))
+        .or_else(|| body.strip_prefix("'fastsh'"));
+    if !matches!(
+        after_bin.and_then(|r| r.as_bytes().first()),
+        Some(b' ' | b'\t')
+    ) {
+        return false;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+
+    let bytes = body.as_bytes();
+    let mut quote = Quote::None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'\r' | b'\n' | 0) {
+            return false;
+        }
+        match quote {
+            Quote::None => match b {
+                b'\'' => quote = Quote::Single,
+                b'"' => quote = Quote::Double,
+                // Reject PowerShell `--%` stop-parsing token (disables `'` quoting while still honoring `|`).
+                b'-' if bytes[i..].starts_with(b"--%") => return false,
+                b';' | b'|' | b'&' | b'>' | b'<' | b'(' | b')' | b'{' | b'}' | b'`' | b'$' => {
+                    return false;
+                }
+                _ => {}
+            },
+            Quote::Single => {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    quote = Quote::None;
+                }
+            }
+            Quote::Double => match b {
+                b'`' => return false,
+                b'$' if bytes.get(i + 1) == Some(&b'(') => return false,
+                b'"' => {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        if i > 0 && bytes[i - 1] == b'\\' {
+                            return false;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    quote = Quote::None;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    quote == Quote::None
+}
+
+/// Validates a direct `fastsh ... <<'DELIM'\n...\nDELIM` single-quoted Bash heredoc invocation
+/// with no extra commands on the header line or after the closing delimiter.
+fn is_clean_fastsh_quoted_heredoc(low: &str) -> bool {
+    let Some(nl_pos) = low.find('\n') else {
+        return false;
+    };
+    let header = low[..nl_pos].strip_suffix('\r').unwrap_or(&low[..nl_pos]);
+    let Some(heredoc_pos) = header.rfind("<<") else {
+        return false;
+    };
+    let cmd_part = header[..heredoc_pos].trim_end_matches([' ', '\t']);
+    if !is_clean_fastsh_cli_rhs(cmd_part) {
+        return false;
+    }
+    let delim_raw = header[heredoc_pos + 2..].trim_start_matches([' ', '\t']);
+    let Some(delim) = delim_raw
+        .strip_prefix('\'')
+        .and_then(|s| s.strip_suffix('\''))
+    else {
+        return false;
+    };
+    if delim.is_empty()
+        || !delim
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return false;
+    }
+    let body = &low[nl_pos + 1..];
+    let mut found_end = false;
+    for line in body.split('\n') {
+        let clean = line.strip_suffix('\r').unwrap_or(line);
+        if found_end {
+            // Only empty trailing newline allowed after closing delimiter.
+            if !clean.is_empty() {
+                return false;
+            }
+        } else if clean == delim {
+            found_end = true;
+        }
+    }
+    found_end
+}
+
+fn is_direct_fastsh_cli_invocation(low: &str) -> bool {
+    is_clean_fastsh_cli_rhs(low) || is_clean_fastsh_quoted_heredoc(low)
+}
+
+fn is_literal_pipe_to_fastsh_cli(low: &str) -> bool {
+    let Some(after_lhs) = strip_ps_single_quoted_literal(low) else {
+        return false;
+    };
+    let after_ws = after_lhs.trim_start_matches([' ', '\t']);
+    let Some(after_pipe) = after_ws.strip_prefix('|') else {
+        return false;
+    };
+    if after_pipe.starts_with('|') {
+        return false;
+    }
+    let rhs = after_pipe.trim_start_matches([' ', '\t']);
+    is_clean_fastsh_cli_rhs(rhs)
+}
+
+fn should_allow_native_shell_for_host(host: HookHost, cmd: &str, is_daemon: bool) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() || is_daemon {
         return true;
     }
     let low = trimmed.to_ascii_lowercase();
     is_direct_fastsh_cli_invocation(&low)
+        || (host == HookHost::Antigravity
+            && (is_literal_pipe_to_fastsh_cli(&low) || low.contains("antigravity_")))
         || NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
 }
 
@@ -769,13 +1227,18 @@ fn evaluate_pre_tool_use_hook_with_homes(
                 .or_else(|| val.get("toolName"))
                 .and_then(|v| v.as_str());
             if let Some(n) = name {
-                if n != "Bash" {
+                let is_shell_tool = match host {
+                    HookHost::ClaudeCode => matches!(n, "Bash" | "PowerShell"),
+                    HookHost::Zcode => n == "Bash",
+                    HookHost::Antigravity => unreachable!(),
+                };
+                if !is_shell_tool {
                     return allow_json(host);
                 }
             }
             let args = val.get("tool_input").or_else(|| val.get("toolInput"));
             let cmd = args
-                .and_then(|a| a.get("command"))
+                .and_then(|a| a.get("command").or_else(|| a.get("CommandLine")))
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             let daemon = args
@@ -792,7 +1255,7 @@ fn evaluate_pre_tool_use_hook_with_homes(
     if tool_name.is_none() && cmd.is_empty() {
         return allow_json(host);
     }
-    if should_allow_native_shell(cmd, is_daemon) {
+    if should_allow_native_shell_for_host(host, cmd, is_daemon) {
         return allow_json(host);
     }
     deny_json(host)
@@ -945,11 +1408,11 @@ fn detect_rule_targets(
             match r.format {
                 RuleFormat::OwnedFile {
                     always_on_frontmatter,
-                    mcp_prefixed,
+                    naming,
                 } => {
                     let content = render_rule_content(
                         always_on_frontmatter,
-                        mcp_prefixed,
+                        naming,
                         include_allow_shell,
                     );
                     rules.push(RuleTarget::Standalone {
@@ -960,9 +1423,8 @@ fn detect_rule_targets(
                         detected,
                     });
                 }
-                RuleFormat::MarkedBlock { mcp_prefixed } => {
-                    let content =
-                        render_rule_content(false, mcp_prefixed, include_allow_shell);
+                RuleFormat::MarkedBlock { naming } => {
+                    let content = render_rule_content(false, naming, include_allow_shell);
                     rules.push(RuleTarget::MarkedBlock {
                         agent: spec.id,
                         path,
@@ -1038,12 +1500,17 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
                     });
                 }
             }
-            AgentHookKind::PiGuardTs => {
+            AgentHookKind::PiGuardTs | AgentHookKind::OmpGuardTs => {
+                let content = if hook.kind == AgentHookKind::OmpGuardTs {
+                    OMP_GUARD_TS
+                } else {
+                    PI_GUARD_TS
+                };
                 hooks.push(HookTarget::Standalone {
                     agent: spec.id,
                     path: homes.join_rel(hook.base, hook.rel_path),
                     marker: Some(MANAGED_JS_MARKER),
-                    content: PI_GUARD_TS,
+                    content,
                     cordis_patch: None,
                     detected: is_mcp_ready(targets, spec.id, dry_run),
                 });
@@ -2212,6 +2679,539 @@ fn strip_jsonc(raw: &str) -> String {
     String::from_utf8(clean).unwrap_or_else(|_| raw.to_string())
 }
 
+fn has_jsonc_comments(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+        } else if b == b'"' {
+            in_str = true;
+            i += 1;
+        } else if bytes[i..].starts_with(b"//") || bytes[i..].starts_with(b"/*") {
+            return true;
+        } else {
+            i += 1;
+        }
+    }
+    false
+}
+
+struct JsoncNode {
+    start: usize,
+    end: usize,
+    kind: JsoncKind,
+}
+
+enum JsoncKind {
+    Object {
+        open_brace: usize,
+        close_brace: usize,
+        members: Vec<JsoncMember>,
+    },
+    Other,
+}
+
+struct JsoncMember {
+    key: String,
+    key_start: usize,
+    value: JsoncNode,
+    trailing_comma: Option<usize>,
+}
+
+fn skip_jsonc_ws_comments(bytes: &[u8], pos: &mut usize) -> bool {
+    while *pos < bytes.len() {
+        if bytes[*pos].is_ascii_whitespace() {
+            *pos += 1;
+        } else if bytes[*pos..].starts_with(b"//") {
+            *pos += 2;
+            while *pos < bytes.len() && bytes[*pos] != b'\n' {
+                *pos += 1;
+            }
+        } else if bytes[*pos..].starts_with(b"/*") {
+            *pos += 2;
+            let mut closed = false;
+            while *pos + 1 < bytes.len() {
+                if bytes[*pos..].starts_with(b"*/") {
+                    *pos += 2;
+                    closed = true;
+                    break;
+                }
+                *pos += 1;
+            }
+            if !closed {
+                return false;
+            }
+        } else {
+            break;
+        }
+    }
+    true
+}
+
+fn parse_jsonc_string(src: &str, pos: &mut usize) -> Option<(usize, usize, String)> {
+    let bytes = src.as_bytes();
+    if bytes.get(*pos) != Some(&b'"') {
+        return None;
+    }
+    let start = *pos;
+    *pos += 1;
+    let mut esc = false;
+    while *pos < bytes.len() {
+        let b = bytes[*pos];
+        if esc {
+            esc = false;
+        } else if b == b'\\' {
+            esc = true;
+        } else if b == b'"' {
+            *pos += 1;
+            let end = *pos;
+            let decoded: String = serde_json::from_str(&src[start..end]).ok()?;
+            return Some((start, end, decoded));
+        }
+        *pos += 1;
+    }
+    None
+}
+
+fn parse_jsonc_value(src: &str, pos: &mut usize, depth: usize) -> Option<JsoncNode> {
+    if depth > 64 {
+        return None;
+    }
+    let bytes = src.as_bytes();
+    if !skip_jsonc_ws_comments(bytes, pos) {
+        return None;
+    }
+    let &b = bytes.get(*pos)?;
+    let start = *pos;
+    match b {
+        b'{' => {
+            let open_brace = *pos;
+            *pos += 1;
+            let mut members = Vec::new();
+            loop {
+                if !skip_jsonc_ws_comments(bytes, pos) {
+                    return None;
+                }
+                if bytes.get(*pos) == Some(&b'}') {
+                    let close_brace = *pos;
+                    *pos += 1;
+                    return Some(JsoncNode {
+                        start,
+                        end: *pos,
+                        kind: JsoncKind::Object {
+                            open_brace,
+                            close_brace,
+                            members,
+                        },
+                    });
+                }
+                let (key_start, _, key) = parse_jsonc_string(src, pos)?;
+                if !skip_jsonc_ws_comments(bytes, pos) || bytes.get(*pos) != Some(&b':') {
+                    return None;
+                }
+                *pos += 1;
+                let value = parse_jsonc_value(src, pos, depth + 1)?;
+                if !skip_jsonc_ws_comments(bytes, pos) {
+                    return None;
+                }
+                if bytes.get(*pos) == Some(&b',') {
+                    let trailing_comma = Some(*pos);
+                    *pos += 1;
+                    members.push(JsoncMember {
+                        key,
+                        key_start,
+                        value,
+                        trailing_comma,
+                    });
+                } else if bytes.get(*pos) == Some(&b'}') {
+                    let close_brace = *pos;
+                    *pos += 1;
+                    members.push(JsoncMember {
+                        key,
+                        key_start,
+                        value,
+                        trailing_comma: None,
+                    });
+                    return Some(JsoncNode {
+                        start,
+                        end: *pos,
+                        kind: JsoncKind::Object {
+                            open_brace,
+                            close_brace,
+                            members,
+                        },
+                    });
+                } else {
+                    return None;
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            loop {
+                if !skip_jsonc_ws_comments(bytes, pos) {
+                    return None;
+                }
+                if bytes.get(*pos) == Some(&b']') {
+                    *pos += 1;
+                    return Some(JsoncNode {
+                        start,
+                        end: *pos,
+                        kind: JsoncKind::Other,
+                    });
+                }
+                let _ = parse_jsonc_value(src, pos, depth + 1)?;
+                if !skip_jsonc_ws_comments(bytes, pos) {
+                    return None;
+                }
+                if bytes.get(*pos) == Some(&b',') {
+                    *pos += 1;
+                } else if bytes.get(*pos) == Some(&b']') {
+                    *pos += 1;
+                    return Some(JsoncNode {
+                        start,
+                        end: *pos,
+                        kind: JsoncKind::Other,
+                    });
+                } else {
+                    return None;
+                }
+            }
+        }
+        b'"' => {
+            let (s_start, end, _) = parse_jsonc_string(src, pos)?;
+            Some(JsoncNode {
+                start: s_start,
+                end,
+                kind: JsoncKind::Other,
+            })
+        }
+        _ => {
+            while *pos < bytes.len()
+                && !bytes[*pos].is_ascii_whitespace()
+                && !matches!(bytes[*pos], b',' | b'}' | b']' | b'/')
+            {
+                *pos += 1;
+            }
+            if *pos == start {
+                return None;
+            }
+            Some(JsoncNode {
+                start,
+                end: *pos,
+                kind: JsoncKind::Other,
+            })
+        }
+    }
+}
+
+fn parse_jsonc_root(src: &str) -> Option<JsoncNode> {
+    let mut pos = 0;
+    let node = parse_jsonc_value(src, &mut pos, 0)?;
+    if !skip_jsonc_ws_comments(src.as_bytes(), &mut pos) || pos != src.len() {
+        return None;
+    }
+    Some(node)
+}
+
+fn jsonc_indent_of(src: &str, offset: usize) -> &str {
+    let line_start = src[..offset].rfind('\n').map_or(0, |p| p + 1);
+    let len = src[line_start..offset]
+        .bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .count();
+    &src[line_start..line_start + len]
+}
+
+fn format_json_indented(val: &Value, base_indent: &str, nl: &str) -> Option<String> {
+    let pretty = serde_json::to_string_pretty(val).ok()?;
+    Some(pretty.replace('\n', &format!("{nl}{base_indent}")))
+}
+
+fn insert_jsonc_member(
+    src: &str,
+    open_brace: usize,
+    close_brace: usize,
+    members: &[JsoncMember],
+    key: &str,
+    val: &Value,
+) -> Option<String> {
+    let nl = if src.contains("\r\n") { "\r\n" } else { "\n" };
+    let key_json = serde_json::to_string(key).ok()?;
+    let close_line_start = src[..close_brace].rfind('\n').map_or(0, |p| p + 1);
+    let close_on_own_line = src[close_line_start..close_brace]
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t'));
+
+    if let Some(last) = members.last() {
+        let member_indent = jsonc_indent_of(src, last.key_start);
+        let formatted_val = format_json_indented(val, member_indent, nl)?;
+        if close_on_own_line {
+            let trailing = if last.trailing_comma.is_some() { "," } else { "" };
+            let entry_line = format!("{member_indent}{key_json}: {formatted_val}{trailing}{nl}");
+            if last.trailing_comma.is_some() {
+                Some(format!(
+                    "{}{}{}",
+                    &src[..close_line_start],
+                    entry_line,
+                    &src[close_line_start..]
+                ))
+            } else {
+                Some(format!(
+                    "{},{}{}{}",
+                    &src[..last.value.end],
+                    &src[last.value.end..close_line_start],
+                    entry_line,
+                    &src[close_line_start..]
+                ))
+            }
+        } else if last.trailing_comma.is_some() {
+            Some(format!(
+                "{} {key_json}: {formatted_val}{}",
+                &src[..close_brace],
+                &src[close_brace..]
+            ))
+        } else {
+            Some(format!(
+                "{},{} {key_json}: {formatted_val}{}",
+                &src[..last.value.end],
+                &src[last.value.end..close_brace],
+                &src[close_brace..]
+            ))
+        }
+    } else {
+        let parent_indent = jsonc_indent_of(src, open_brace);
+        let child_indent = format!("{parent_indent}  ");
+        let formatted_val = format_json_indented(val, &child_indent, nl)?;
+        if close_on_own_line {
+            Some(format!(
+                "{}{child_indent}{key_json}: {formatted_val}{nl}{}",
+                &src[..close_line_start],
+                &src[close_line_start..]
+            ))
+        } else {
+            Some(format!(
+                "{}{nl}{child_indent}{key_json}: {formatted_val}{nl}{parent_indent}{}",
+                &src[..open_brace + 1],
+                &src[close_brace..]
+            ))
+        }
+    }
+}
+
+fn patch_jsonc_upsert(
+    raw: &str,
+    json_path: &[&str],
+    fastsh_val: &Value,
+    ensure_schema_version: Option<u64>,
+) -> Option<String> {
+    let mut cur = raw.to_string();
+    if let Some(sv) = ensure_schema_version {
+        let root = parse_jsonc_root(&cur)?;
+        let JsoncKind::Object {
+            open_brace,
+            close_brace,
+            members,
+        } = root.kind
+        else {
+            return None;
+        };
+        if !members.iter().any(|m| m.key == "schema_version") {
+            cur = insert_jsonc_member(&cur, open_brace, close_brace, &members, "schema_version", &json!(sv))?;
+        }
+    }
+
+    let root = parse_jsonc_root(&cur)?;
+    let nl = if cur.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut node = &root;
+    for (depth, &seg) in json_path.iter().enumerate() {
+        let JsoncKind::Object {
+            open_brace,
+            close_brace,
+            members,
+        } = &node.kind
+        else {
+            return None;
+        };
+        if let Some(member) = members.iter().find(|m| m.key == seg) {
+            node = &member.value;
+        } else {
+            let mut nested = json!({ "fastsh": fastsh_val });
+            for &inner in json_path[depth + 1..].iter().rev() {
+                nested = json!({ inner: nested });
+            }
+            return insert_jsonc_member(&cur, *open_brace, *close_brace, members, seg, &nested);
+        }
+    }
+
+    let JsoncKind::Object {
+        open_brace,
+        close_brace,
+        members,
+    } = &node.kind
+    else {
+        return None;
+    };
+    if let Some(existing) = members.iter().find(|m| m.key == "fastsh") {
+        let indent = jsonc_indent_of(&cur, existing.key_start);
+        let formatted_val = format_json_indented(fastsh_val, indent, nl)?;
+        Some(format!(
+            "{}{formatted_val}{}",
+            &cur[..existing.value.start],
+            &cur[existing.value.end..]
+        ))
+    } else {
+        insert_jsonc_member(&cur, *open_brace, *close_brace, members, "fastsh", fastsh_val)
+    }
+}
+
+fn remove_jsonc_member(src: &str, members: &[JsoncMember], idx: usize) -> String {
+    let m = &members[idx];
+    let key_line_start = src[..m.key_start].rfind('\n').map_or(0, |p| p + 1);
+    let only_ws_before = src[key_line_start..m.key_start]
+        .bytes()
+        .all(|b| matches!(b, b' ' | b'\t'));
+    let del_start = if only_ws_before {
+        key_line_start
+    } else {
+        m.key_start
+    };
+    let after_val = m.trailing_comma.map_or(m.value.end, |c| c + 1);
+    let mut del_end = after_val;
+    if only_ws_before {
+        let bytes = src.as_bytes();
+        let mut scan = after_val;
+        while scan < bytes.len() && matches!(bytes[scan], b' ' | b'\t') {
+            scan += 1;
+        }
+        if bytes.get(scan) == Some(&b'\r') && bytes.get(scan + 1) == Some(&b'\n') {
+            del_end = scan + 2;
+        } else if bytes.get(scan) == Some(&b'\n') {
+            del_end = scan + 1;
+        }
+    }
+
+    // If removing the final member leaves a preceding sibling with a comma, strip that comma
+    // so the file stays valid in both strict JSON and JSONC.
+    if idx + 1 == members.len() && idx > 0 {
+        if let Some(prev_comma) = members[idx - 1].trailing_comma {
+            if prev_comma < del_start {
+                return format!(
+                    "{}{}{}",
+                    &src[..prev_comma],
+                    &src[prev_comma + 1..del_start],
+                    &src[del_end..]
+                );
+            }
+        }
+    }
+    format!("{}{}", &src[..del_start], &src[del_end..])
+}
+
+fn patch_jsonc_remove(raw: &str, json_path: &[&str]) -> Option<String> {
+    let root = parse_jsonc_root(raw)?;
+    let mut node = &root;
+    for &seg in json_path {
+        let JsoncKind::Object { members, .. } = &node.kind else {
+            return None;
+        };
+        node = &members.iter().find(|m| m.key == seg)?.value;
+    }
+    let JsoncKind::Object { members, .. } = &node.kind else {
+        return None;
+    };
+    let idx = members.iter().position(|m| m.key == "fastsh")?;
+    let mut cur = remove_jsonc_member(raw, members, idx);
+
+    // Prune empty nested parent containers (e.g. `mcp.servers` -> `mcp`) unless they contain user comments.
+    if json_path.len() > 1 {
+        for depth in (0..json_path.len()).rev() {
+            let Some(tree) = parse_jsonc_root(&cur) else {
+                break;
+            };
+            let mut parent = &tree;
+            let mut ok = true;
+            for &seg in &json_path[..depth] {
+                if let JsoncKind::Object { members, .. } = &parent.kind {
+                    if let Some(m) = members.iter().find(|m| m.key == seg) {
+                        parent = &m.value;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            let JsoncKind::Object { members, .. } = &parent.kind else {
+                break;
+            };
+            let Some(target_idx) = members.iter().position(|m| m.key == json_path[depth]) else {
+                break;
+            };
+            let JsoncKind::Object {
+                open_brace,
+                close_brace,
+                members: child_members,
+            } = &members[target_idx].value.kind
+            else {
+                break;
+            };
+            if child_members.is_empty() && !has_jsonc_comments(&cur[open_brace + 1..*close_brace]) {
+                cur = remove_jsonc_member(&cur, members, target_idx);
+            } else {
+                break;
+            }
+        }
+    }
+
+    Some(cur)
+}
+
+fn should_preserve_jsonc(file_path: &Path, raw_no_bom: &str) -> bool {
+    has_jsonc_comments(raw_no_bom)
+        || file_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("jsonc"))
+}
+
+fn prune_empty_nested_json_path(root: &mut Value, json_path: &[&str]) {
+    if json_path.len() <= 1 {
+        return;
+    }
+    for depth in (0..json_path.len()).rev() {
+        let Some(parent_obj) = json_get_obj_path_mut(root, &json_path[..depth]) else {
+            break;
+        };
+        let key = json_path[depth];
+        let is_empty_obj = parent_obj
+            .get(key)
+            .and_then(|v| v.as_object())
+            .is_some_and(|o| o.is_empty());
+        if is_empty_obj {
+            parent_obj.remove(key);
+        } else {
+            break;
+        }
+    }
+}
+
 fn parse_json_str(raw: &str) -> Result<Value, String> {
     let clean = strip_jsonc(strip_bom(raw));
     serde_json::from_str::<Value>(&clean).map_err(|e| format!("invalid JSON: {e}"))
@@ -2225,8 +3225,10 @@ fn json_servers_has_fastsh(raw: &str, path: &[&str], shape: JsonServerShape) -> 
         return false;
     };
     match shape {
-        JsonServerShape::Standard => true,
-        JsonServerShape::TypedStdio => entry.get("enabled").and_then(|b| b.as_bool()) != Some(false),
+        JsonServerShape::Standard | JsonServerShape::CopilotLocal => true,
+        JsonServerShape::TypedStdio | JsonServerShape::StandardEnabled => {
+            entry.get("enabled").and_then(|b| b.as_bool()) != Some(false)
+        }
         JsonServerShape::LocalArgv => entry.get("disabled").and_then(|b| b.as_bool()) != Some(true),
     }
 }
@@ -2239,7 +3241,15 @@ fn upsert_json_servers(
     command: &Path,
     args: &[String],
 ) -> Result<bool, String> {
-    let mut root_val = read_json_object_or_empty(file_path)?;
+    let existing_raw = if file_path.is_file() {
+        Some(fs::read_to_string(file_path).map_err(|e| format!("read error: {e}"))?)
+    } else {
+        None
+    };
+    let mut root_val = match existing_raw.as_deref() {
+        Some(raw) if !strip_bom(raw).trim().is_empty() => parse_json_str(strip_bom(raw).trim())?,
+        _ => Value::Object(Map::new()),
+    };
     let root_obj = root_val
         .as_object_mut()
         .ok_or_else(|| "top-level JSON value must be an object".to_string())?;
@@ -2264,6 +3274,19 @@ fn upsert_json_servers(
                 "args".to_string(),
                 Value::Array(args.iter().cloned().map(Value::String).collect()),
             );
+        }
+        JsonServerShape::StandardEnabled => {
+            entry.insert(
+                "command".to_string(),
+                Value::String(command.to_string_lossy().into_owned()),
+            );
+            entry.insert(
+                "args".to_string(),
+                Value::Array(args.iter().cloned().map(Value::String).collect()),
+            );
+            if entry.get("enabled").and_then(|b| b.as_bool()) == Some(false) {
+                entry.remove("enabled");
+            }
         }
         JsonServerShape::TypedStdio => {
             entry.insert("type".to_string(), Value::String("stdio".to_string()));
@@ -2291,14 +3314,47 @@ fn upsert_json_servers(
                 entry.remove("disabled");
             }
         }
+        JsonServerShape::CopilotLocal => {
+            entry.insert("type".to_string(), Value::String("local".to_string()));
+            entry.insert(
+                "command".to_string(),
+                Value::String(command.to_string_lossy().into_owned()),
+            );
+            entry.insert(
+                "args".to_string(),
+                Value::Array(args.iter().cloned().map(Value::String).collect()),
+            );
+            // Preserve a user-narrowed `tools` allowlist; only default to all tools when absent/invalid.
+            if !entry.get("tools").is_some_and(Value::is_array) {
+                entry.insert("tools".to_string(), json!(["*"]));
+            }
+        }
     }
-    servers_obj.insert("fastsh".to_string(), Value::Object(entry));
+    let fastsh_val = Value::Object(entry);
+    servers_obj.insert("fastsh".to_string(), fastsh_val.clone());
+
+    if let Some(raw) = existing_raw.as_deref() {
+        let body = strip_bom(raw);
+        if !body.trim().is_empty() && should_preserve_jsonc(file_path, body) {
+            if let Some(patched) =
+                patch_jsonc_upsert(body, json_path, &fastsh_val, ensure_schema_version)
+            {
+                if parse_json_str(&patched).ok().as_ref() == Some(&root_val) {
+                    let backed_up = ensure_backup(file_path)?;
+                    atomic_write_text(file_path, &patched)?;
+                    return Ok(backed_up);
+                }
+            }
+        }
+    }
+
     write_json_pretty(file_path, &root_val)
 }
 
 fn remove_json_servers(file_path: &Path, json_path: &[&str]) -> Result<bool, String> {
     let raw = fs::read_to_string(file_path).map_err(|e| format!("read error: {e}"))?;
-    let trimmed = strip_bom(&raw).trim();
+    let body = strip_bom(&raw);
+    let trimmed = body.trim();
     if trimmed.is_empty() {
         return Ok(false);
     }
@@ -2309,6 +3365,25 @@ fn remove_json_servers(file_path: &Path, json_path: &[&str]) -> Result<bool, Str
     if servers_obj.remove("fastsh").is_none() {
         return Ok(false);
     }
+    prune_empty_nested_json_path(&mut root_val, json_path);
+
+    if should_preserve_jsonc(file_path, body) {
+        if let Some(patched) = patch_jsonc_remove(body, json_path) {
+            if let Ok(parsed) = parse_json_str(&patched) {
+                if !json_servers_has_fastsh(&patched, json_path, JsonServerShape::Standard)
+                    && (parsed == root_val
+                        || json_get_path(&parsed, json_path)
+                            .and_then(|v| v.as_object())
+                            .is_some_and(|o| o.is_empty()))
+                {
+                    let _ = ensure_backup(file_path)?;
+                    atomic_write_text(file_path, &patched)?;
+                    return Ok(true);
+                }
+            }
+        }
+    }
+
     let _ = write_json_pretty(file_path, &root_val)?;
     Ok(true)
 }
@@ -2443,7 +3518,14 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
         .as_array_mut()
         .ok_or_else(|| "`PreToolUse` must be a JSON array".to_string())?;
 
+    let default_matcher = match kind {
+        JsonHookKind::ClaudeCode => "Bash|PowerShell",
+        JsonHookKind::Zcode => "Bash",
+        JsonHookKind::Antigravity => unreachable!(),
+    };
+
     if let Some(existing) = pre_arr.iter_mut().find(|e| is_fastsh_json_hook_entry(kind, e)) {
+        let mut sole_fastsh = false;
         if let Some(hooks) = existing.get_mut("hooks").and_then(|v| v.as_array_mut()) {
             let mut updated_first = false;
             hooks.retain_mut(|item| {
@@ -2459,10 +3541,21 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
                     true
                 }
             });
+            sole_fastsh = hooks.len() == 1;
+        }
+        // Upgrade a fastsh-only Claude Code `"Bash"` entry to `"Bash|PowerShell"` without altering
+        // any shared user hook's matcher.
+        if kind == JsonHookKind::ClaudeCode
+            && sole_fastsh
+            && existing.get("matcher").and_then(|v| v.as_str()) == Some("Bash")
+        {
+            if let Some(obj) = existing.as_object_mut() {
+                obj.insert("matcher".to_string(), json!(default_matcher));
+            }
         }
     } else {
         pre_arr.push(json!({
-            "matcher": "Bash",
+            "matcher": default_matcher,
             "hooks": [hook_item]
         }));
     }
@@ -3736,12 +4829,20 @@ mod tests {
                 codex_home: up.join(".codex"),
                 claude_json_dir: up.clone(),
                 claude_config_dir: up.join(".claude"),
-                user_profile: up,
+                user_profile: up.clone(),
                 appdata: app,
                 local_appdata: loc.clone(),
                 hermes_home: loc.join("hermes"),
                 pi_agent_home: loc.join("pi").join("agent"),
                 omp_agent_home: loc.join("omp").join("agent"),
+                openclaw_home: up.join(".openclaw"),
+                openclaw_workspace: up.join(".openclaw").join("workspace"),
+                openclaw_config_path: None,
+                minimax_home: up.join(".minimax"),
+                kimi_code_home: up.join(".kimi-code"),
+                copilot_home: up.join(".copilot"),
+                codebuddy_home: up.join(".codebuddy"),
+                qoder_home: up.join(".qoder"),
                 dsh_profile: None,
             },
         )
@@ -4541,7 +5642,16 @@ model:
         assert!(!oc_dir.join("opencode.json").exists(), "should update existing opencode.jsonc");
         assert!(oc_dir.join("opencode.jsonc.fastsh.bak").is_file());
 
-        let oc_val: Value = serde_json::from_str(&fs::read_to_string(&oc_jsonc).unwrap()).unwrap();
+        let oc_raw = fs::read_to_string(&oc_jsonc).unwrap();
+        assert!(
+            oc_raw.contains("// Global OpenCode config"),
+            "line comment must survive install:\n{oc_raw}"
+        );
+        assert!(
+            oc_raw.contains("/* existing servers */"),
+            "block comment must survive install:\n{oc_raw}"
+        );
+        let oc_val = parse_json_str(&oc_raw).unwrap();
         assert_eq!(oc_val["$schema"], "https://opencode.ai/config.json");
         assert_eq!(oc_val["mcp"]["servers"]["github"]["type"], "local");
         let oc_fastsh = oc_val["mcp"]["servers"]["fastsh"].as_object().unwrap();
@@ -4552,17 +5662,28 @@ model:
         assert!(!oc_fastsh.contains_key("enabled"));
         assert!(fs::read_to_string(&oc_rules).unwrap().contains(RULE_BLOCK_START));
 
-        // OpenCode `disabled: true` is treated as unconfigured, and reinstall clears it
-        let mut disabled_oc = oc_val.clone();
-        disabled_oc["mcp"]["servers"]["fastsh"]["disabled"] = json!(true);
-        fs::write(&oc_jsonc, serde_json::to_string_pretty(&disabled_oc).unwrap()).unwrap();
+        // OpenCode `disabled: true` is treated as unconfigured, and reinstall clears it while preserving comments
+        let fastsh_pos = oc_raw.rfind("\"fastsh\"").unwrap();
+        let disabled_raw = format!(
+            "{}{}",
+            &oc_raw[..fastsh_pos],
+            oc_raw[fastsh_pos..].replacen(
+                "\"type\": \"local\"",
+                "\"disabled\": true,\n        \"type\": \"local\"",
+                1
+            )
+        );
+        fs::write(&oc_jsonc, &disabled_raw).unwrap();
         assert!(!json_servers_has_fastsh(
             &fs::read_to_string(&oc_jsonc).unwrap(),
             &["mcp", "servers"],
             JsonServerShape::LocalArgv
         ));
         run_install_with_opts(&homes, &exe, false, None, false, false).unwrap();
-        let re_enabled_oc: Value = serde_json::from_str(&fs::read_to_string(&oc_jsonc).unwrap()).unwrap();
+        let re_enabled_raw = fs::read_to_string(&oc_jsonc).unwrap();
+        assert!(re_enabled_raw.contains("// Global OpenCode config"));
+        assert!(re_enabled_raw.contains("/* existing servers */"));
+        let re_enabled_oc = parse_json_str(&re_enabled_raw).unwrap();
         assert!(re_enabled_oc["mcp"]["servers"]["fastsh"].get("disabled").is_none());
 
         let muse_val: Value = serde_json::from_str(&fs::read_to_string(&muse_cfg).unwrap()).unwrap();
@@ -4570,9 +5691,18 @@ model:
         assert_eq!(muse_val["mcpServers"]["fastsh"]["type"], "stdio");
         assert_eq!(muse_val["mcpServers"]["fastsh"]["enabled"], true);
 
-        // Existing Muse schema_version: 2 + sibling server survive install/uninstall
+        // Existing Muse schema_version: 2 + sibling server survive install/uninstall; JSONC comments survive uninstall
         run_uninstall_with_paths(&homes, false).unwrap();
-        let oc_after: Value = serde_json::from_str(&fs::read_to_string(&oc_jsonc).unwrap()).unwrap();
+        let oc_after_raw = fs::read_to_string(&oc_jsonc).unwrap();
+        assert!(
+            oc_after_raw.contains("// Global OpenCode config"),
+            "line comment must survive uninstall:\n{oc_after_raw}"
+        );
+        assert!(
+            oc_after_raw.contains("/* existing servers */"),
+            "block comment must survive uninstall:\n{oc_after_raw}"
+        );
+        let oc_after = parse_json_str(&oc_after_raw).unwrap();
         assert!(oc_after["mcp"]["servers"].get("fastsh").is_none());
         assert_eq!(oc_after["mcp"]["servers"]["github"]["type"], "local");
         assert_eq!(fs::read_to_string(&oc_rules).unwrap(), orig_oc_rules);
@@ -5007,17 +6137,33 @@ model:
         // Live install wires both Pi and Oh-My-Pi independently
         run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
 
-        for (dir, sibling_key) in [
-            (&homes.pi_agent_home, "pi-tool"),
-            (&homes.omp_agent_home, "omp-tool"),
+        // OMP requires the typed stdio server shape; Pi uses the plain command/args shape.
+        let omp_v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(homes.omp_agent_home.join("mcp.json")).unwrap()).unwrap();
+        assert_eq!(omp_v["mcpServers"]["fastsh"]["type"], "stdio");
+        assert_eq!(omp_v["mcpServers"]["fastsh"]["enabled"], true);
+        assert!(omp_v["mcpServers"]["omp-tool"].is_object());
+        let pi_v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(homes.pi_agent_home.join("mcp.json")).unwrap()).unwrap();
+        assert!(pi_v["mcpServers"]["fastsh"].get("type").is_none());
+        assert!(pi_v["mcpServers"]["pi-tool"].is_object());
+        assert!(pi_v["mcpServers"]["fastsh"].is_object());
+
+        // OMP rules reference the single-underscore bridge names; Pi keeps the double-underscore ones.
+        let omp_rules = fs::read_to_string(homes.omp_agent_home.join("AGENTS.md")).unwrap();
+        assert!(omp_rules.contains("mcp__fastsh_run"));
+        assert!(!omp_rules.contains("mcp__fastsh__run"));
+        let pi_rules = fs::read_to_string(homes.pi_agent_home.join("AGENTS.md")).unwrap();
+        assert!(pi_rules.contains("mcp__fastsh__run"));
+
+        for (dir, guard_marker) in [
+            (&homes.pi_agent_home, "type PiApi"),
+            (&homes.omp_agent_home, "type OmpApi"),
         ] {
-            let cfg_txt = fs::read_to_string(dir.join("mcp.json")).unwrap();
-            let v: serde_json::Value = serde_json::from_str(&cfg_txt).unwrap();
-            assert!(v["mcpServers"][sibling_key].is_object());
-            assert!(v["mcpServers"]["fastsh"].is_object());
             assert!(has_marked_block(&dir.join("AGENTS.md"), RULE_BLOCK_START));
             let guard_txt = fs::read_to_string(dir.join("extensions").join("fastsh-guard.ts")).unwrap();
             assert!(guard_txt.contains(MANAGED_JS_MARKER));
+            assert!(guard_txt.contains(guard_marker));
         }
 
         // Uninstall removes fastsh entries and guards while preserving sibling configs
@@ -5558,27 +6704,579 @@ model:
 
     #[test]
     fn antigravity_rule_and_hook_support_subagents_and_fastsh_cli_fallback() {
-        let agy_rule = render_rule_content(true, false, true);
+        let agy_rule = render_rule_content(true, RuleNaming::AntigravityCallMcp, true);
         assert!(agy_rule.contains("call_mcp_tool"), "{agy_rule}");
         assert!(agy_rule.contains("ServerName: \"fastsh\""), "{agy_rule}");
         assert!(agy_rule.contains("EnableMCPTools: true"), "{agy_rule}");
         assert!(agy_rule.contains("fastsh run"), "{agy_rule}");
+        assert!(agy_rule.contains("fastsh batch"), "{agy_rule}");
+        assert!(agy_rule.contains("--stdin"), "{agy_rule}");
 
-        let claude_rule = render_rule_content(false, true, true);
+        // Antigravity IDE workflow (always_on_frontmatter=false) also uses AntigravityCallMcp naming!
+        let agy_workflow = render_rule_content(false, RuleNaming::AntigravityCallMcp, true);
+        assert!(!agy_workflow.contains("trigger: always_on"), "{agy_workflow}");
+        assert!(agy_workflow.contains("call_mcp_tool"), "{agy_workflow}");
+        assert!(agy_workflow.contains("EnableMCPTools: true"), "{agy_workflow}");
+
+        let claude_rule = render_rule_content(false, RuleNaming::DoubleUnderscore, true);
         assert!(!claude_rule.contains("EnableMCPTools"), "{claude_rule}");
+        assert!(claude_rule.contains("mcp__fastsh__run"), "{claude_rule}");
+
+        let omp_rule = render_rule_content(false, RuleNaming::Omp, true);
+        assert!(omp_rule.contains("mcp__fastsh_run"), "{omp_rule}");
+        assert!(omp_rule.contains("mcp__fastsh_run_batch"), "{omp_rule}");
+        assert!(omp_rule.contains("mcp__fastsh_session"), "{omp_rule}");
+        assert!(!omp_rule.contains("mcp__fastsh__"), "{omp_rule}");
+        assert!(omp_rule.contains("built-in `bash` tool"), "{omp_rule}");
 
         let deny = deny_json(HookHost::Antigravity);
         assert!(deny.contains("call_mcp_tool"), "{deny}");
         assert!(deny.contains("fastsh run"), "{deny}");
+        assert!(deny.contains("fastsh batch"), "{deny}");
+        assert!(deny.contains("--stdin"), "{deny}");
 
-        assert!(should_allow_native_shell("fastsh run \"rg foo src\"", false));
-        assert!(should_allow_native_shell("& fastsh run \"echo ok\"", false));
-        assert!(should_allow_native_shell("\"fastsh\" doctor", false));
-        assert!(should_allow_native_shell(
+        assert!(should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "fastsh run \"rg foo src\"",
+            false
+        ));
+        assert!(should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "& fastsh run \"echo ok\"",
+            false
+        ));
+        assert!(should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "\"fastsh\" doctor",
+            false
+        ));
+        assert!(should_allow_native_shell_for_host(
+            HookHost::Antigravity,
             "& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\" run \"echo ok\"",
             false
         ));
-        assert!(!should_allow_native_shell("echo fastsh", false));
-        assert!(!should_allow_native_shell("Get-ChildItem", false));
+        assert!(!should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "echo fastsh",
+            false
+        ));
+        assert!(!should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "Get-ChildItem",
+            false
+        ));
+    }
+
+    #[test]
+    fn hook_allows_clean_ps_literal_pipes_blocks_smuggling_and_hooks_claude_powershell() {
+        let allowed = [
+            r#"'["echo a","echo b"]' | fastsh batch --stdin"#,
+            r#"'[{"cmd":"echo ''hi''"},{"cmd":"echo $HOME","timeout_ms":5000}]' | fastsh batch --stdin --max-concurrency 4 --timeout-ms 15000"#,
+            "'[\n  \"echo a\",\n  \"echo b\"\n]' | & fastsh batch --stdin",
+            r#"'["echo a"]'|fastsh batch --stdin"#,
+            r#"'["echo a"]' | "fastsh" batch --stdin --cwd "C:\Users\Alice (Work)\repo""#,
+            r#"'["echo a"]' | 'fastsh' batch --stdin --cwd 'C:\Users\Alice (Work)\repo'"#,
+            r#"'["echo a"]' | FASTSH batch --stdin"#,
+            "@'\n[{\"cmd\":\"echo hi | wc -l; echo $(ok)\"},{\"cmd\":\"echo $HOME\",\"timeout_ms\":5000}]\n'@ | fastsh batch --stdin --max-concurrency 4",
+            "@'\r\n[\"echo a\"]\r\n'@ | fastsh batch --stdin",
+            "@'   \t\r\n[\"echo a\"]\r\n'@ | & \"fastsh\" batch --stdin --cwd \"C:\\Users\\Alice (Work)\\repo\"",
+            "@'\n  '@\n[\"echo a\"]\n'@ | fastsh batch --stdin",
+            "@'\n'@ | fastsh batch --stdin",
+            "fastsh batch --stdin <<'EOF'\n[\"echo a\"]\nEOF",
+        ];
+        for cmd in allowed {
+            assert!(
+                should_allow_native_shell_for_host(HookHost::Antigravity, cmd, false),
+                "expected ALLOW for: {cmd:?}"
+            );
+        }
+
+        let denied = [
+            r#""$(calc)" | fastsh batch --stdin"#,
+            "@\"\n$(calc)\n\"@ | fastsh batch --stdin",
+            r#"echo '["echo a"]' | fastsh batch --stdin"#,
+            r#"Get-Content jobs.json | fastsh batch --stdin"#,
+            r#"(calc) | fastsh batch --stdin"#,
+            r#"calc; '["echo a"]' | fastsh batch --stdin"#,
+            r#"'["a"]' + $(calc) | fastsh batch --stdin"#,
+            // Unicode smart quotes (\u{2018}..\u{201F})
+            "'foo\u{2018} ; calc ; ' | fastsh batch --stdin",
+            "'foo\u{2019} ; calc ; ' | fastsh batch --stdin",
+            "'foo\u{201A} ; calc ; ' | fastsh batch --stdin",
+            "'foo\u{201B} ; calc ; ' | fastsh batch --stdin",
+            "\u{2018}foo\u{2019} | fastsh batch --stdin",
+            "@'\nfoo\n\u{2019}@ ; calc\n'@ | fastsh batch --stdin",
+            "'[\"a\"]' | fastsh batch --cwd \u{201C}$(calc)\u{201D} --stdin",
+            "'[\"a\"]' | fastsh batch --cwd \u{201E}$(calc)\u{201D} --stdin",
+            // PowerShell 5.1 Unicode dashes (\u{2013}..\u{2015}) masquerading as `--%` stop-parsing
+            "'[\"a\"]' | fastsh batch \u{2013}\u{2013}% '| whoami #'",
+            "'[\"a\"]' | fastsh batch \u{2014}% '| whoami #'",
+            "'[\"a\"]' | fastsh batch -\u{2015}% '| whoami #'",
+            "fastsh batch \u{2013}\u{2013}% '| whoami #'",
+            // Direct `fastsh` command chaining / heredoc smuggling
+            "fastsh doctor; whoami",
+            "fastsh run \"ok\" && whoami",
+            "fastsh run \"$(calc)\"",
+            "fastsh batch --stdin <<'EOF'; whoami\n[\"a\"]\nEOF",
+            "fastsh batch --stdin <<'EOF'\n[\"a\"]\nEOF\nwhoami",
+            "fastsh batch --stdin <<EOF\n$(calc)\nEOF",
+            // Here-string terminator smuggling & invalid headers
+            "@'\nfoo\r'@ ; calc ; @'\n'@ | fastsh batch --stdin",
+            "@'\n'@ ; calc\n'@ | fastsh batch --stdin",
+            "@'x\n[\"a\"]\n'@ | fastsh batch --stdin",
+            "@'\r[\"a\"]\r'@ | fastsh batch --stdin",
+            "@'\n[\"a\"]\n'@ + $(calc) | fastsh batch --stdin",
+            "@'\n[\"a\"]\n'@; calc | fastsh batch --stdin",
+            "@'\n[\"a\"]\n'@\n| fastsh batch --stdin",
+            r#"'["a"]' || fastsh batch --stdin"#,
+            r#"'["a"]'; fastsh batch --stdin"#,
+            r#"'["a"] | fastsh batch --stdin"#,
+            "@'\n[\"a\"] | fastsh batch --stdin",
+            r#"'["a"]' | fastsh batch --% '| whoami #'"#,
+            r#"'["a"]' | fastsh --% ' | whoami #'"#,
+            "'[\"a\"]' | fastsh batch\u{00A0}--%\u{00A0}' | whoami #'",
+            r#"'["a"]' | fastsh batch --stdin; whoami"#,
+            r#"'["a"]' | fastsh batch --stdin | Out-Null"#,
+            r#"'["a"]' | fastsh batch --stdin & whoami"#,
+            r#"'["a"]' | fastsh batch --stdin && whoami"#,
+            r#"'["a"]' | fastsh batch --stdin > out.txt"#,
+            r#"'["a"]' | fastsh batch --stdin 2>&1"#,
+            r#"'["a"]' | fastsh batch --stdin < in.txt"#,
+            "'[\"a\"]' | fastsh batch --stdin\nwhoami",
+            "'[\"a\"]' | fastsh batch --stdin\r\nwhoami",
+            r#"'["a"]' | fastsh batch --stdin (whoami)"#,
+            r#"'["a"]' | fastsh batch --stdin $(whoami)"#,
+            r#"'["a"]' | fastsh batch --stdin { whoami }"#,
+            "'[\"a\"]' | fastsh batch --stdin `whoami`",
+            "'[\"a\"]' | fastsh batch --stdin `\n; whoami",
+            r#"'["a"]' | fastsh batch --cwd $env:TEMP --stdin"#,
+            r#"'["a"]' | fastsh batch --cwd "$(whoami)" --stdin"#,
+            "'[\"a\"]' | fastsh batch --cwd \"a`b\" --stdin",
+            r#"'["a"]' | fastsh batch --cwd "C:\repo\" ; whoami ; "" --stdin"#,
+            r#"'["a"]' | fastsh batch --cwd "a\"" ; whoami ; "a\"" --stdin"#,
+            r#"'["a"]' | fastsh batch --cwd "unclosed --stdin"#,
+            r#"'["a"]' | fastsh batch --cwd 'unclosed --stdin"#,
+            r#"'["a"]' | && fastsh batch --stdin"#,
+            r#"'["a"]' | & & fastsh batch --stdin"#,
+            r#"'["a"]' | . fastsh batch --stdin"#,
+            r#"'["a"]' | fastsh-evil batch --stdin"#,
+            r#"'["a"]' | fastsh"#,
+            r#"'["a"]' | powershell -Command whoami"#,
+        ];
+        for cmd in denied {
+            assert!(
+                !should_allow_native_shell_for_host(HookHost::Antigravity, cmd, false),
+                "expected DENY for: {cmd:?}"
+            );
+        }
+
+        // `antigravity_` bypass token is scoped strictly to Antigravity, not Claude Code or ZCode.
+        assert!(should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "echo $env:ANTIGRAVITY_TOKEN",
+            false
+        ));
+        for host in [HookHost::ClaudeCode, HookHost::Zcode] {
+            assert!(!should_allow_native_shell_for_host(
+                host,
+                "echo antigravity_ && whoami",
+                false
+            ));
+        }
+
+        // Bash hosts reject PowerShell literal pipes and allow clean Bash heredocs.
+        let bash_denied = [
+            "@'\n'; id; '\n'@ | fastsh batch --stdin",
+            r#"'id' | fastsh batch --stdin"#,
+            r#"'/bin/sh' | fastsh batch --stdin"#,
+            r#"'["echo a"]' | fastsh batch --stdin"#,
+        ];
+        let bash_heredoc = "fastsh batch --stdin <<'EOF'\n[\"echo a\"]\nEOF";
+        for host in [HookHost::ClaudeCode, HookHost::Zcode] {
+            for cmd in bash_denied {
+                assert!(
+                    !should_allow_native_shell_for_host(host, cmd, false),
+                    "expected DENY on {host:?} for: {cmd:?}"
+                );
+            }
+            assert!(
+                should_allow_native_shell_for_host(host, bash_heredoc, false),
+                "expected ALLOW on {host:?} for Bash heredoc"
+            );
+        }
+
+        // End-to-end PreToolUse hook JSON checks including Claude Code `PowerShell` tool
+        let (base, homes) = temp_homes("agy_cc_ps_hook");
+        let agy_cfg = homes
+            .user_profile
+            .join(".gemini")
+            .join("config")
+            .join("mcp_config.json");
+        fs::create_dir_all(agy_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &agy_cfg,
+            r#"{"mcpServers":{"fastsh":{"command":"fastsh.exe","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        let cc_cfg = homes.user_profile.join(".claude.json");
+        fs::write(
+            &cc_cfg,
+            r#"{"mcpServers":{"fastsh":{"command":"fastsh.exe","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+
+        let ok_payload = serde_json::to_string(&json!({
+            "toolCall": {
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "@'\n[{\"cmd\":\"echo hi\"}]\n'@ | fastsh batch --stdin"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            evaluate_pre_tool_use_hook_with_homes(HookHost::Antigravity, &ok_payload, Some(&homes)),
+            allow_json(HookHost::Antigravity)
+        );
+
+        let cc_ps_payload = serde_json::to_string(&json!({
+            "tool_name": "PowerShell",
+            "tool_input": { "command": "Get-ChildItem src" }
+        }))
+        .unwrap();
+        let cc_ps_resp = evaluate_pre_tool_use_hook_with_homes(
+            HookHost::ClaudeCode,
+            &cc_ps_payload,
+            Some(&homes),
+        );
+        let cc_ps_v: Value = serde_json::from_str(&cc_ps_resp).unwrap();
+        assert_eq!(cc_ps_v["hookSpecificOutput"]["permissionDecision"], "deny");
+
+        // Claude Code settings.json installs `"matcher": "Bash|PowerShell"`
+        let exe = std::env::current_exe().unwrap();
+        let only_cc = vec!["claude-code".to_string()];
+        run_install_filtered(&homes, &exe, false, None, true, false, Some(&only_cc)).unwrap();
+        let cc_settings: Value = serde_json::from_str(
+            &fs::read_to_string(homes.claude_config_dir.join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cc_settings["hooks"]["PreToolUse"][0]["matcher"],
+            "Bash|PowerShell"
+        );
+        let cc_rule =
+            fs::read_to_string(homes.claude_config_dir.join("rules").join("fastsh.md")).unwrap();
+        assert!(cc_rule.contains("mcp__fastsh__run"), "{cc_rule}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn jsonc_uninstall_prunes_empty_nested_servers_while_preserving_comments() {
+        let (base, homes) = temp_homes("jsonc_prune_empty");
+        let exe = std::env::current_exe().unwrap();
+        let oc_dir = homes.xdg_config.join("opencode");
+        fs::create_dir_all(&oc_dir).unwrap();
+        let oc_jsonc = oc_dir.join("opencode.jsonc");
+        fs::write(
+            &oc_jsonc,
+            "{\n  // Keep top comment\n  \"$schema\": \"https://opencode.ai/config.json\"\n}\n",
+        )
+        .unwrap();
+
+        let only_oc = vec!["opencode".to_string()];
+        run_install_filtered(&homes, &exe, false, None, false, false, Some(&only_oc)).unwrap();
+        let installed = fs::read_to_string(&oc_jsonc).unwrap();
+        assert!(installed.contains("// Keep top comment"), "{installed}");
+        assert!(json_servers_has_fastsh(
+            &installed,
+            &["mcp", "servers"],
+            JsonServerShape::LocalArgv
+        ));
+
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let after = fs::read_to_string(&oc_jsonc).unwrap();
+        assert!(after.contains("// Keep top comment"), "{after}");
+        let parsed = parse_json_str(&after).unwrap();
+        assert_eq!(parsed["$schema"], "https://opencode.ai/config.json");
+        assert!(
+            parsed.get("mcp").is_none(),
+            "empty mcp/servers container must be pruned on uninstall:\n{after}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_new_client_homes_handles_env_tilde_and_fallbacks() {
+        let (base, homes) = temp_homes("resolve_new_homes");
+        let up = &homes.user_profile;
+
+        assert_eq!(
+            resolve_env_home(up, None, ".openclaw"),
+            up.join(".openclaw")
+        );
+        assert_eq!(
+            resolve_env_home(up, Some("~/custom-claw"), ".openclaw"),
+            up.join("custom-claw")
+        );
+        assert_eq!(
+            resolve_env_home(up, Some(r"D:\custom-minimax"), ".minimax"),
+            PathBuf::from(r"D:\custom-minimax")
+        );
+
+        assert_eq!(resolve_openclaw_home(up, None, None, None), up.join(".openclaw"));
+        assert_eq!(
+            resolve_openclaw_home(up, None, None, Some("work")),
+            up.join(".openclaw-work")
+        );
+        assert_eq!(
+            resolve_openclaw_home(up, None, None, Some("default")),
+            up.join(".openclaw")
+        );
+        assert_eq!(
+            resolve_openclaw_home(up, None, None, Some("../escape")),
+            up.join(".openclaw")
+        );
+        assert_eq!(
+            resolve_openclaw_home(up, Some("~/oc-home"), None, Some("work")),
+            up.join("oc-home").join(".openclaw-work")
+        );
+        assert_eq!(
+            resolve_openclaw_home(up, Some("~/oc-home"), Some("~/oc-state"), Some("work")),
+            up.join("oc-state")
+        );
+        let oc_state = up.join(".openclaw");
+        assert_eq!(
+            resolve_openclaw_workspace(&oc_state, None),
+            oc_state.join("workspace")
+        );
+        assert_eq!(
+            resolve_openclaw_workspace(&oc_state, Some(r"D:\oc-ws")),
+            PathBuf::from(r"D:\oc-ws")
+        );
+
+        assert_eq!(resolve_minimax_home(up, None, None, None), up.join(".minimax"));
+        assert_eq!(
+            resolve_minimax_home(up, None, None, Some("work")),
+            up.join(".minimax-work")
+        );
+        assert_eq!(
+            resolve_minimax_home(up, None, Some("~/mavis"), Some("work")),
+            up.join("mavis")
+        );
+        assert_eq!(
+            resolve_minimax_home(up, Some("~/mm"), Some("~/mavis"), Some("work")),
+            up.join("mm")
+        );
+
+        let cb = up.join(".codebuddy-order");
+        fs::create_dir_all(&cb).unwrap();
+        assert_eq!(
+            resolve_config_file(&cb, ".mcp.json", None, Some("mcp.json")),
+            cb.join(".mcp.json")
+        );
+        fs::write(cb.join("mcp.json"), "{}").unwrap();
+        assert_eq!(
+            resolve_config_file(&cb, ".mcp.json", None, Some("mcp.json")),
+            cb.join("mcp.json")
+        );
+        fs::write(cb.join(".mcp.json"), "{}").unwrap();
+        assert_eq!(
+            resolve_config_file(&cb, ".mcp.json", None, Some("mcp.json")),
+            cb.join(".mcp.json")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_rules_and_uninstall_roundtrip_for_six_new_clients() {
+        let (base, mut homes) = temp_homes("six_new_clients");
+        let exe = std::env::current_exe().unwrap();
+
+        fs::create_dir_all(&homes.openclaw_home).unwrap();
+        let openclaw_cfg = homes.openclaw_home.join("openclaw.json");
+        fs::write(
+            &openclaw_cfg,
+            r#"{"gateway":{"port":3001},"mcp":{"servers":{"fastsh":{"command":"old.exe","enabled":false}}}}"#,
+        )
+        .unwrap();
+        assert!(!json_servers_has_fastsh(
+            &fs::read_to_string(&openclaw_cfg).unwrap(),
+            &["mcp", "servers"],
+            JsonServerShape::StandardEnabled
+        ));
+
+        fs::create_dir_all(&homes.minimax_home).unwrap();
+        let minimax_cfg = homes.minimax_home.join("mcp.json");
+
+        fs::create_dir_all(&homes.kimi_code_home).unwrap();
+        let kimi_cfg = homes.kimi_code_home.join("mcp.json");
+
+        fs::create_dir_all(&homes.copilot_home).unwrap();
+        let copilot_cfg = homes.copilot_home.join("mcp-config.json");
+        fs::write(
+            &copilot_cfg,
+            r#"{"mcpServers":{"fastsh":{"type":"local","command":"old.exe","args":[],"tools":["run","run_batch"]}}}"#,
+        )
+        .unwrap();
+
+        fs::create_dir_all(&homes.codebuddy_home).unwrap();
+        let codebuddy_cfg = homes.codebuddy_home.join(".mcp.json");
+
+        fs::create_dir_all(&homes.qoder_home).unwrap();
+        let qoder_cfg = homes.qoder_home.join("settings.json");
+        fs::write(&qoder_cfg, r#"{"theme":"dark"}"#).unwrap();
+
+        let only_new: Vec<String> = [
+            "openclaw",
+            "minimax-code",
+            "kimi-code",
+            "copilot-cli",
+            "codebuddy",
+            "qoder-cli",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let out = run_install_filtered(&homes, &exe, false, None, true, false, Some(&only_new))
+            .unwrap();
+        assert!(out.contains("OpenClaw"), "out: {out}");
+        assert!(out.contains("MiniMax Code"), "out: {out}");
+        assert!(out.contains("Kimi Code"), "out: {out}");
+        assert!(out.contains("Copilot CLI"), "out: {out}");
+        assert!(out.contains("CodeBuddy"), "out: {out}");
+        assert!(out.contains("Qoder CLI"), "out: {out}");
+
+        let oc_val: Value = serde_json::from_str(&fs::read_to_string(&openclaw_cfg).unwrap()).unwrap();
+        assert_eq!(oc_val["gateway"]["port"], 3001);
+        assert_eq!(oc_val["mcp"]["servers"]["fastsh"]["args"], json!(["mcp"]));
+        assert!(oc_val["mcp"]["servers"]["fastsh"].get("enabled").is_none());
+        assert!(json_servers_has_fastsh(
+            &fs::read_to_string(&openclaw_cfg).unwrap(),
+            &["mcp", "servers"],
+            JsonServerShape::StandardEnabled
+        ));
+        assert!(!homes.openclaw_workspace.join("AGENTS.md").exists());
+
+        fs::create_dir_all(&homes.openclaw_workspace).unwrap();
+        run_install_filtered(&homes, &exe, false, None, true, false, Some(&only_new)).unwrap();
+        assert!(has_marked_block(
+            &homes.openclaw_workspace.join("AGENTS.md"),
+            RULE_BLOCK_START
+        ));
+
+        assert!(json_servers_has_fastsh(
+            &fs::read_to_string(&minimax_cfg).unwrap(),
+            &["mcpServers"],
+            JsonServerShape::Standard
+        ));
+        assert!(has_marked_block(
+            &homes.minimax_home.join("AGENTS.md"),
+            RULE_BLOCK_START
+        ));
+
+        assert!(json_servers_has_fastsh(
+            &fs::read_to_string(&kimi_cfg).unwrap(),
+            &["mcpServers"],
+            JsonServerShape::Standard
+        ));
+        assert!(has_marked_block(
+            &homes.kimi_code_home.join("AGENTS.md"),
+            RULE_BLOCK_START
+        ));
+
+        let cp_val: Value = serde_json::from_str(&fs::read_to_string(&copilot_cfg).unwrap()).unwrap();
+        assert_eq!(cp_val["mcpServers"]["fastsh"]["type"], "local");
+        assert_eq!(cp_val["mcpServers"]["fastsh"]["args"], json!(["mcp"]));
+        assert_eq!(cp_val["mcpServers"]["fastsh"]["tools"], json!(["run", "run_batch"]));
+        assert_ne!(cp_val["mcpServers"]["fastsh"]["command"], "old.exe");
+        assert!(has_marked_block(
+            &homes.copilot_home.join("copilot-instructions.md"),
+            RULE_BLOCK_START
+        ));
+
+        assert!(json_servers_has_fastsh(
+            &fs::read_to_string(&codebuddy_cfg).unwrap(),
+            &["mcpServers"],
+            JsonServerShape::Standard
+        ));
+        assert!(has_marked_block(
+            &homes.codebuddy_home.join("CODEBUDDY.md"),
+            RULE_BLOCK_START
+        ));
+
+        let qd_val: Value = serde_json::from_str(&fs::read_to_string(&qoder_cfg).unwrap()).unwrap();
+        assert_eq!(qd_val["theme"], "dark");
+        assert_eq!(qd_val["mcpServers"]["fastsh"]["args"], json!(["mcp"]));
+        assert!(has_marked_block(
+            &homes.qoder_home.join("AGENTS.md"),
+            RULE_BLOCK_START
+        ));
+
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!json_servers_has_fastsh(
+            &fs::read_to_string(&openclaw_cfg).unwrap(),
+            &["mcp", "servers"],
+            JsonServerShape::Standard
+        ));
+        assert!(!has_marked_block(
+            &homes.openclaw_workspace.join("AGENTS.md"),
+            RULE_BLOCK_START
+        ));
+        assert!(!json_servers_has_fastsh(
+            &fs::read_to_string(&copilot_cfg).unwrap(),
+            &["mcpServers"],
+            JsonServerShape::CopilotLocal
+        ));
+        assert!(!has_marked_block(
+            &homes.copilot_home.join("copilot-instructions.md"),
+            RULE_BLOCK_START
+        ));
+        assert!(!json_servers_has_fastsh(
+            &fs::read_to_string(&qoder_cfg).unwrap(),
+            &["mcpServers"],
+            JsonServerShape::Standard
+        ));
+        assert!(!has_marked_block(
+            &homes.qoder_home.join("AGENTS.md"),
+            RULE_BLOCK_START
+        ));
+
+        let codebuddy_legacy = homes.codebuddy_home.join("mcp.json");
+        fs::remove_file(&codebuddy_cfg).unwrap();
+        fs::write(&codebuddy_legacy, r#"{"mcpServers":{"other":{"command":"x"}}}"#).unwrap();
+        let only_cb = ["codebuddy".to_string()];
+        run_install_filtered(&homes, &exe, false, None, false, false, Some(&only_cb)).unwrap();
+        assert!(!codebuddy_cfg.exists(), "must not create a shadowing .mcp.json");
+        let cb_val: Value =
+            serde_json::from_str(&fs::read_to_string(&codebuddy_legacy).unwrap()).unwrap();
+        assert_eq!(cb_val["mcpServers"]["other"]["command"], "x");
+        assert!(cb_val["mcpServers"]["fastsh"].is_object());
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!json_servers_has_fastsh(
+            &fs::read_to_string(&codebuddy_legacy).unwrap(),
+            &["mcpServers"],
+            JsonServerShape::Standard
+        ));
+
+        let oc_custom = base.join("custom-openclaw.json");
+        fs::write(&oc_custom, "{}").unwrap();
+        homes.openclaw_config_path = Some(oc_custom.clone());
+        let only_oc = ["openclaw".to_string()];
+        run_install_filtered(&homes, &exe, false, None, false, false, Some(&only_oc)).unwrap();
+        assert!(json_servers_has_fastsh(
+            &fs::read_to_string(&oc_custom).unwrap(),
+            &["mcp", "servers"],
+            JsonServerShape::StandardEnabled
+        ));
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!json_servers_has_fastsh(
+            &fs::read_to_string(&oc_custom).unwrap(),
+            &["mcp", "servers"],
+            JsonServerShape::StandardEnabled
+        ));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -254,8 +254,20 @@ impl FastshMcp {
     }
 
     fn with_metrics_writer(root: Option<PathBuf>, metrics_writer: Arc<metrics::MetricsWriter>) -> Self {
+        let mut tool_router = Self::tool_router();
+        let mut always_load = rmcp::model::JsonObject::new();
+        always_load.insert(
+            "anthropic/alwaysLoad".to_string(),
+            serde_json::Value::Bool(true),
+        );
+        for route in tool_router.map.values_mut() {
+            route.attr = route
+                .attr
+                .clone()
+                .with_meta(rmcp::model::MetaObject(always_load.clone()));
+        }
         Self {
-            tool_router: Self::tool_router(),
+            tool_router,
             sessions: Arc::new(SessionManager::new()),
             metrics_writer,
             root,
@@ -269,12 +281,45 @@ impl FastshMcp {
         self.metrics_writer.clone()
     }
 
-    fn client(&self) -> String {
+    fn record_client_from_ctx(
+        &self,
+        ctx: &rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Option<String> {
+        let resolved = ctx
+            .client_info()
+            .as_ref()
+            .and_then(explicit_client_from_info)?;
+        let _ = self.client_name.set(resolved.clone());
+        Some(resolved)
+    }
+
+    fn client_for(&self, ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> String {
+        if let Some(resolved) = self.record_client_from_ctx(ctx) {
+            return resolved;
+        }
         self.client_name
             .get()
             .cloned()
             .unwrap_or_else(|| metrics::resolve_mcp_client(""))
     }
+}
+
+fn explicit_client_from_info(info: &rmcp::model::Implementation) -> Option<String> {
+    let by_name = metrics::normalize_client(&info.name);
+    if by_name != "other" {
+        return Some(by_name);
+    }
+    if let Some(title) = info.title.as_deref() {
+        let by_title = metrics::normalize_client(title);
+        if by_title != "other" {
+            return Some(by_title);
+        }
+    }
+    None
+}
+
+fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
+    explicit_client_from_info(info).unwrap_or_else(|| metrics::resolve_mcp_client(""))
 }
 
 struct CancelBridgeGuard(Option<tokio::task::JoinHandle<()>>);
@@ -313,6 +358,7 @@ impl FastshMcp {
         let t0 = Instant::now();
         let cap = args.max_output_bytes.unwrap_or(self.run_max_output_bytes);
         let compact = args.compact.unwrap_or(false);
+        let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         match shell::run_command_with_root_cancel(
             &args.cmd,
@@ -326,7 +372,7 @@ impl FastshMcp {
             Ok(out) => {
                 let measured = output::format_capped_run_measured(&out, cap, compact);
                 let ev = metrics::build_run_event(
-                    &self.client(),
+                    &client,
                     "run",
                     &args.cmd,
                     args.cwd.as_deref(),
@@ -368,7 +414,7 @@ impl FastshMcp {
                     spilled: false,
                 };
                 let ev = metrics::build_run_event(
-                    &self.client(),
+                    &client,
                     "run",
                     &args.cmd,
                     args.cwd.as_deref(),
@@ -420,6 +466,7 @@ impl FastshMcp {
         let budget = args.max_output_bytes.unwrap_or(self.batch_max_output_bytes);
         let compact = args.compact.unwrap_or(false);
         let fail_fast = args.fail_fast.unwrap_or(false);
+        let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         let batch_out = shell::run_batch_with_opts_cancel(
             jobs.clone(),
@@ -430,7 +477,7 @@ impl FastshMcp {
         )
         .await;
         let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
-        let ev = metrics::build_batch_event(&self.client(), "batch", &jobs, &batch_out, &measured);
+        let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
             && batch_out.results.iter().all(|r| match r {
@@ -451,13 +498,14 @@ impl FastshMcp {
         Parameters(args): Parameters<SessionArgs>,
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
+        let client = self.client_for(&ctx);
         let action_name = args.action.clone();
         let action_cwd = args.cwd.clone();
         if ctx.ct.is_cancelled() {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             let msg = format!("session request cancelled\n[{elapsed_ms}ms · error]");
             let ev = metrics::build_session_event(
-                &self.client(),
+                &client,
                 &action_name,
                 action_cwd.as_deref(),
                 elapsed_ms,
@@ -547,7 +595,7 @@ impl FastshMcp {
         match res {
             Ok(Ok(text)) => {
                 let ev = metrics::build_session_event(
-                    &self.client(),
+                    &client,
                     &action_name,
                     action_cwd.as_deref(),
                     elapsed_ms,
@@ -560,7 +608,7 @@ impl FastshMcp {
             Ok(Err(err)) => {
                 let msg = format!("{err}\n[{elapsed_ms}ms · error]");
                 let ev = metrics::build_session_event(
-                    &self.client(),
+                    &client,
                     &action_name,
                     action_cwd.as_deref(),
                     elapsed_ms,
@@ -573,7 +621,7 @@ impl FastshMcp {
             Err(e) => {
                 let msg = format!("session task error: {e}\n[{elapsed_ms}ms · error]");
                 let ev = metrics::build_session_event(
-                    &self.client(),
+                    &client,
                     &action_name,
                     action_cwd.as_deref(),
                     elapsed_ms,
@@ -602,9 +650,39 @@ impl ServerHandler for FastshMcp {
     ) -> Result<rmcp::model::InitializeResult, McpError> {
         let _ = self
             .client_name
-            .set(metrics::resolve_mcp_client(&request.client_info.name));
+            .set(resolve_client_info(&request.client_info));
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
+    }
+
+    async fn discover(
+        &self,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::DiscoverResult, McpError> {
+        self.record_client_from_ctx(&context);
+        Ok(rmcp::model::DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        ))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<rmcp::model::PaginatedRequestParams>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
+    ) -> Result<rmcp::model::ListToolsResult, McpError> {
+        self.record_client_from_ctx(&context);
+        let supports_cache_hints = context
+            .protocol_version()
+            .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
+        Ok(rmcp::model::ListToolsResult {
+            result_type: Some(rmcp::model::ResultType::COMPLETE),
+            tools: self.tool_router.list_all(),
+            meta: None,
+            next_cursor: None,
+            ttl_ms: supports_cache_hints.then_some(0),
+            cache_scope: supports_cache_hints.then_some(rmcp::model::CacheScope::Public),
+        })
     }
 }
 
@@ -1030,6 +1108,15 @@ mod tests {
         let raw = serde_json::to_string(&tools).unwrap();
         assert!(!raw.contains("\"anyOf\""), "schema must not use anyOf for Gemini/Antigravity compatibility");
         assert!(!raw.contains("\"oneOf\""), "schema must not use oneOf for Gemini/Antigravity compatibility");
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        for tool in &parsed {
+            assert_eq!(
+                tool["_meta"]["anthropic/alwaysLoad"],
+                serde_json::Value::Bool(true),
+                "expected _meta.anthropic/alwaysLoad=true on tool {}",
+                tool["name"]
+            );
+        }
     }
 
     #[test]
@@ -1098,6 +1185,9 @@ mod tests {
         let raw_tools = serde_json::to_string(tools).unwrap();
         assert!(!raw_tools.contains("\"anyOf\""));
         assert!(!raw_tools.contains("\"oneOf\""));
+        for tool in tools {
+            assert_eq!(tool["_meta"]["anthropic/alwaysLoad"], true);
+        }
 
         let run_resp = resps.iter().find(|v| v["id"] == 3).unwrap();
         assert_eq!(run_resp["result"]["isError"], true);
@@ -1518,5 +1608,145 @@ mod tests {
         writer.shutdown();
         let _ = std::fs::remove_file(&metrics_file);
         let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
+    }
+
+    async fn run_mcp_client_attribution_test(
+        tag: &str,
+        msgs: &[&str],
+    ) -> (Vec<serde_json::Value>, Vec<metrics::MetricEvent>) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let metrics_file = std::env::temp_dir().join(format!(
+            "fastsh_mcp_client_attr_{tag}_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&metrics_file);
+        let mcp = FastshMcp::with_metrics_path(None, metrics_file.clone());
+        let writer = mcp.metrics_writer();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+
+        let (r, mut w) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(r);
+
+        let mut resps = Vec::new();
+        for m in msgs {
+            let req: serde_json::Value = serde_json::from_str(m).unwrap();
+            w.write_all(m.as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+            w.flush().await.unwrap();
+            if !req["id"].is_null() {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                assert!(n > 0, "MCP server exited before sending response for {m}");
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                resps.push(v);
+            }
+        }
+
+        drop(w);
+        drop(reader);
+        server_task.await.unwrap();
+        writer.shutdown();
+
+        let recorded = metrics::read_events_from_path(&metrics_file);
+        let _ = std::fs::remove_file(&metrics_file);
+        let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
+        (resps, recorded)
+    }
+
+    #[tokio::test]
+    async fn mcp_2026_07_28_inline_client_info_attributes_all_tools_without_initialize() {
+        let msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo hi"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"codex-mcp-client","title":"Codex","version":"0.174.0"}}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["echo batch"]},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"desktop-app","title":"Codex Desktop","version":"0.174.0"}}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"session","arguments":{"action":"list"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo switched"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"cursor-vscode","version":"1.0"}}}}"#,
+        ];
+
+        let (resps, recorded) =
+            run_mcp_client_attribution_test("inline_2026_07_28", &msgs).await;
+        for r in &resps {
+            assert!(r["error"].is_null(), "unexpected JSON-RPC error: {r}");
+            assert_ne!(r["result"]["isError"], true, "unexpected tool error: {r}");
+        }
+
+        let clients: Vec<&str> = recorded.iter().map(|e| e.client.as_str()).collect();
+        assert_eq!(clients, vec!["codex", "codex", "codex", "cursor"]);
+    }
+
+    #[tokio::test]
+    async fn mcp_2026_07_28_discover_and_list_tools_cache_client_info_for_later_calls() {
+        let msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"claude-code","version":"2.0"}}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo cached"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        ];
+
+        let (resps, recorded) =
+            run_mcp_client_attribution_test("discover_cache_2026_07_28", &msgs).await;
+        for r in &resps {
+            assert!(r["error"].is_null(), "unexpected JSON-RPC error: {r}");
+        }
+        let tools = resps[1]["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 3);
+        for tool in tools {
+            assert_eq!(tool["_meta"]["anthropic/alwaysLoad"], true);
+        }
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].client, "claude-code");
+
+        // Also verify `tools/list` alone caches `clientInfo` for later calls that omit it.
+        let list_msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"desktop-app","title":"Codex Desktop","version":"1.0"}}}}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo list-cached"},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}"#,
+        ];
+        let (list_resps, list_recorded) =
+            run_mcp_client_attribution_test("list_cache_2026_07_28", &list_msgs).await;
+        for r in &list_resps {
+            assert!(r["error"].is_null(), "unexpected JSON-RPC error: {r}");
+        }
+        assert_eq!(list_recorded.len(), 1);
+        assert_eq!(list_recorded[0].client, "codex");
+    }
+
+    #[tokio::test]
+    async fn mcp_legacy_initialize_uses_client_info_title_fallback() {
+        let msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"desktop-app","title":"Codex Desktop","version":"1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo legacy"}}}"#,
+        ];
+
+        let (resps, recorded) = run_mcp_client_attribution_test("legacy_title", &msgs).await;
+        for r in &resps {
+            assert!(r["error"].is_null(), "unexpected JSON-RPC error: {r}");
+        }
+        let run_resp = resps.iter().find(|r| r["id"] == 2).unwrap();
+        assert_ne!(run_resp["result"]["isError"], true, "unexpected tool error: {run_resp}");
+
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].client, "codex");
+    }
+
+    #[test]
+    fn explicit_client_from_info_prefers_name_then_title() {
+        let info = |v: serde_json::Value| -> rmcp::model::Implementation {
+            serde_json::from_value(v).unwrap()
+        };
+        let name_and_title =
+            info(serde_json::json!({"name":"cursor-vscode","title":"Codex","version":"1"}));
+        assert_eq!(explicit_client_from_info(&name_and_title).as_deref(), Some("cursor"));
+        let title_only =
+            info(serde_json::json!({"name":"desktop-app","title":"Codex Desktop","version":"1"}));
+        assert_eq!(explicit_client_from_info(&title_only).as_deref(), Some("codex"));
+        let unknown = info(serde_json::json!({"name":"desktop-app","title":"App","version":"1"}));
+        assert_eq!(explicit_client_from_info(&unknown), None);
+        let no_title = info(serde_json::json!({"name":"mcp-client","version":"1"}));
+        assert_eq!(explicit_client_from_info(&no_title), None);
     }
 }
