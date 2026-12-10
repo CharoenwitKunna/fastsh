@@ -18,17 +18,18 @@ use windows_sys::Win32::Foundation::{
     WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadDirectoryChangesW, FILE_ACTION_MODIFIED, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
-    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, ReadDirectoryChangesW, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
+    FILE_ACTION_RENAMED_OLD_NAME, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED,
+    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::Threading::{ResetEvent, WaitForMultipleObjects, INFINITE};
 
 const MAX_CACHE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_SINGLE_CACHED_FILE_BYTES: usize = 512 * 1024;
-const MAX_CACHED_TREE_ENTRIES: usize = 50_000;
+const MAX_CACHED_TREE_ENTRIES: usize = 250_000;
 const MAX_WATCHED_ROOTS: usize = 8;
 const CACHE_SHARD_COUNT: usize = 16;
 const MAX_CLOCK_REF: u8 = 3;
@@ -535,7 +536,11 @@ pub struct DirWatcher {
     active: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     pub(crate) tree_epoch: Arc<AtomicU64>,
-    pub(crate) content_epoch: Arc<AtomicU64>,
+    pub(crate) reset_epoch: Arc<AtomicU64>,
+    pub(crate) mutation_seq: Arc<AtomicU64>,
+    /// Bumped by the watcher thread AFTER its invalidation batch has removed stale keys.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) settled_seq: Arc<AtomicU64>,
     stop_event: Option<Arc<OwnedHandle>>,
     thread_handle: Mutex<Option<thread::JoinHandle<()>>>,
 }
@@ -543,6 +548,18 @@ pub struct DirWatcher {
 impl DirWatcher {
     pub(crate) fn is_active(&self) -> bool {
         self.active.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn snapshot_epochs(&self) -> (u64, u64) {
+        let mut_seq = self.mutation_seq.load(Ordering::Acquire);
+        let reset_ep = self.reset_epoch.load(Ordering::Acquire);
+        (reset_ep, mut_seq)
+    }
+
+    pub(crate) fn is_unchanged(&self, pre_reset: u64, pre_mut: u64) -> bool {
+        self.is_active()
+            && self.reset_epoch.load(Ordering::Acquire) == pre_reset
+            && self.mutation_seq.load(Ordering::Acquire) == pre_mut
     }
 
     fn stop(&self) {
@@ -574,7 +591,7 @@ pub struct WorkspaceCache {
     trees: TreeCache,
     in_flight_trees: Arc<Mutex<InFlightTreeMap>>,
     watchers: RwLock<VecDeque<WatchedRoot>>,
-    contents: [ContentShard; CACHE_SHARD_COUNT],
+    contents: Arc<[ContentShard; CACHE_SHARD_COUNT]>,
 }
 
 static WORKSPACE_CACHE: OnceLock<WorkspaceCache> = OnceLock::new();
@@ -644,9 +661,19 @@ fn with_lru_key<T>(p: &Path, f: impl FnOnce(&str) -> T) -> T {
 fn clean_win_path(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
     if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-        PathBuf::from(format!(r"\\{unc}").replace('/', "\\"))
+        let norm = format!(r"\\{unc}").replace('/', "\\");
+        if norm.encode_utf16().count() > 240 {
+            PathBuf::from(s.replace('/', "\\"))
+        } else {
+            PathBuf::from(norm)
+        }
     } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        PathBuf::from(stripped.replace('/', "\\"))
+        let norm = stripped.replace('/', "\\");
+        if norm.encode_utf16().count() > 240 {
+            PathBuf::from(s.replace('/', "\\"))
+        } else {
+            PathBuf::from(norm)
+        }
     } else {
         PathBuf::from(s.replace('/', "\\"))
     }
@@ -734,12 +761,6 @@ pub(crate) fn paths_equal_raw(a: &Path, b: &Path) -> bool {
     lru_key(a).trim_end_matches('\\') == lru_key(b).trim_end_matches('\\')
 }
 
-pub(crate) fn paths_equal_ci(a: &Path, b: &Path) -> bool {
-    let ca = lru_key(&canonical_key(a));
-    let cb = lru_key(&canonical_key(b));
-    ca.trim_end_matches('\\') == cb.trim_end_matches('\\')
-}
-
 pub(crate) fn metadata_sig(meta: &fs::Metadata) -> (u64, u128) {
     let size = meta.len();
     let mtime_ns = meta
@@ -767,11 +788,11 @@ impl WorkspaceCache {
             },
             in_flight_trees: Arc::new(Mutex::new(HashMap::new())),
             watchers: RwLock::new(VecDeque::new()),
-            contents: std::array::from_fn(|_| ContentShard {
+            contents: Arc::new(std::array::from_fn(|_| ContentShard {
                 lru: RwLock::new(ContentLru::new(per_shard_bytes)),
                 hits: AtomicU64::new(0),
                 misses: AtomicU64::new(0),
-            }),
+            })),
         }
     }
 
@@ -791,23 +812,7 @@ impl WorkspaceCache {
     }
 
     fn remove_content_under(&self, prefix: &str) {
-        for shard in &self.contents {
-            shard.lru.write().remove_under(prefix);
-        }
-    }
-
-    fn apply_invalidation_batch(&self, files: &[String], prefixes: &[String]) {
-        let mut by_shard: [Vec<&str>; CACHE_SHARD_COUNT] = std::array::from_fn(|_| Vec::new());
-        for f in files {
-            by_shard[content_shard_index(f)].push(f.as_str());
-        }
-        let has_prefixes = !prefixes.is_empty();
-        for (shard, shard_files) in self.contents.iter().zip(by_shard.iter()) {
-            if shard_files.is_empty() && !has_prefixes {
-                continue;
-            }
-            shard.lru.write().apply_invalidation_batch(shard_files, prefixes);
-        }
+        remove_content_under_shards(&self.contents, prefix);
     }
 
     #[cfg(test)]
@@ -842,7 +847,7 @@ impl WorkspaceCache {
         for dw in stopped {
             dw.stop_and_join();
         }
-        for shard in &self.contents {
+        for shard in self.contents.iter() {
             shard.lru.write().clear();
         }
     }
@@ -891,24 +896,33 @@ impl WorkspaceCache {
         let canon = canonical_key(path);
         let raw_k = lru_key(path);
         let canon_k = lru_key(&canon);
-        self.remove_content_key(&raw_k);
-        if canon_k != raw_k {
-            self.remove_content_key(&canon_k);
-        }
         let name = canon
             .file_name()
             .and_then(|n| n.to_str())
             .map(|s| s.to_ascii_lowercase())
             .unwrap_or_default();
         if created_or_deleted || name == ".gitignore" || name == ".ignore" || canon.is_dir() {
+            // `invalidate_tree` bumps `mutation_seq` BEFORE removing content entries.
             self.invalidate_tree(&canon);
+            if canon_k != raw_k {
+                self.remove_content_key(&raw_k);
+            }
         } else {
+            // Bump `mutation_seq` BEFORE removing keys so any concurrent reader that
+            // snapshotted `(pre_reset, pre_mut)` before the disk write sees `mutation_seq`
+            // changed and cannot re-insert stale bytes under the still-valid `reset_epoch`.
             let canon_clean = canon_k.trim_end_matches('\\');
-            let watchers = self.watchers.read();
-            for wr in watchers.iter() {
-                if lkey_is_under(canon_clean, &wr.lkey, &wr.lkey_slash) {
-                    wr.watcher.content_epoch.fetch_add(1, Ordering::AcqRel);
+            {
+                let watchers = self.watchers.read();
+                for wr in watchers.iter() {
+                    if lkey_is_under(canon_clean, &wr.lkey, &wr.lkey_slash) {
+                        wr.watcher.mutation_seq.fetch_add(1, Ordering::AcqRel);
+                    }
                 }
+            }
+            self.remove_content_key(&raw_k);
+            if canon_k != raw_k {
+                self.remove_content_key(&canon_k);
             }
         }
     }
@@ -928,7 +942,7 @@ impl WorkspaceCache {
                     || lkey_is_under(&wr.lkey, canon_clean, &canon_slash)
                 {
                     wr.watcher.tree_epoch.fetch_add(1, Ordering::AcqRel);
-                    wr.watcher.content_epoch.fetch_add(1, Ordering::AcqRel);
+                    wr.watcher.mutation_seq.fetch_add(1, Ordering::AcqRel);
                 }
             }
         }
@@ -1182,7 +1196,7 @@ impl WorkspaceCache {
         }
 
         // Release `self.watchers` lock before waiting on `ready_rx.recv_timeout(500ms)`.
-        let watcher = spawn_dir_watcher(canon_root.to_path_buf());
+        let watcher = spawn_dir_watcher(canon_root.to_path_buf(), Arc::clone(&self.contents));
         let mut duplicate_to_stop: Option<Arc<DirWatcher>> = None;
         let ret = {
             let mut watchers = self.watchers.write();
@@ -1258,13 +1272,13 @@ impl WorkspaceCache {
         with_lru_key(path, |key| {
             let dw = self.covering_watcher_for_lkey(key)?;
             let shard = self.content_shard(key);
-            let out = f(&shard.lru.read(), key, dw.id, dw.content_epoch.load(Ordering::Acquire))?;
+            let out = f(&shard.lru.read(), key, dw.id, dw.reset_epoch.load(Ordering::Acquire))?;
             shard.hits.fetch_add(1, Ordering::Relaxed);
             Some(out)
         })
     }
 
-    fn probe_raw_watched_bytes(&self, path: &Path) -> Option<Arc<Vec<u8>>> {
+    pub(crate) fn probe_raw_watched_bytes(&self, path: &Path) -> Option<Arc<Vec<u8>>> {
         self.with_raw_watched(path, |lru, key, wid, ep| lru.get_checked_watched(key, wid, ep))
     }
 
@@ -1301,7 +1315,7 @@ impl WorkspaceCache {
             let dw_opt = self.covering_watcher_for_lkey(key);
             let shard = self.content_shard(key);
             if let Some(dw) = dw_opt {
-                let cur_ep = dw.content_epoch.load(Ordering::Acquire);
+                let cur_ep = dw.reset_epoch.load(Ordering::Acquire);
                 let guard = shard.lru.read();
                 let Some((watcher_id, content_epoch, size, mtime_ns, bytes)) = guard.peek_entry(key)
                 else {
@@ -1402,17 +1416,23 @@ impl WorkspaceCache {
             with_lru_key(&canon, |k| self.remove_content_key_if_present(k));
             return fs::read(&canon).map(Arc::new);
         }
-        if canon != path {
-            if let Some(hit) = with_lru_key(&canon, |k| {
-                let shard = self.content_shard(k);
-                let hit = shard.lru.read().get_if_matching(k, size, mtime_ns)?;
-                shard.hits.fetch_add(1, Ordering::Relaxed);
-                Some(hit)
-            }) {
-                return Ok(hit);
-            }
+        enum VerifiedLookup {
+            Hit(Arc<Vec<u8>>),
+            Miss(String),
         }
-        let key = lru_key(&canon);
+        let key = match with_lru_key(&canon, |k| {
+            if canon != path {
+                let shard = self.content_shard(k);
+                if let Some(hit) = shard.lru.read().get_if_matching(k, size, mtime_ns) {
+                    shard.hits.fetch_add(1, Ordering::Relaxed);
+                    return VerifiedLookup::Hit(hit);
+                }
+            }
+            VerifiedLookup::Miss(k.to_string())
+        }) {
+            VerifiedLookup::Hit(hit) => return Ok(hit),
+            VerifiedLookup::Miss(key) => key,
+        };
         let shard = self.content_shard(&key);
         shard.misses.fetch_add(1, Ordering::Relaxed);
         let mut file = fs::File::open(&canon)?;
@@ -1459,22 +1479,40 @@ impl WorkspaceCache {
         if is_symlink_or_reparse(&canon) {
             return fs::read(&canon).map(Arc::new);
         }
-        let dw_opt = with_lru_key(&canon, |k| self.covering_watcher_for_lkey(k));
-        let pre_tag = dw_opt
-            .as_ref()
-            .map(|dw| (dw.id, dw.content_epoch.load(Ordering::Acquire)));
-
-        if let Some((wid, cur_ep)) = pre_tag {
-            if let Some(hit) = with_lru_key(&canon, |k| {
-                let shard = self.content_shard(k);
-                let hit = shard.lru.read().get_checked_watched(k, wid, cur_ep)?;
-                shard.hits.fetch_add(1, Ordering::Relaxed);
-                Some(hit)
-            }) {
-                return Ok(hit);
-            }
+        enum WalkLookup {
+            Hit(Arc<Vec<u8>>),
+            Miss {
+                key: String,
+                dw_opt: Option<Arc<DirWatcher>>,
+                pre_tag: Option<(u64, u64, u64)>,
+            },
         }
-        let key = lru_key(&canon);
+        let (key, dw_opt, pre_tag) = match with_lru_key(&canon, |k| {
+            let dw_opt = self.covering_watcher_for_lkey(k);
+            let pre_tag = dw_opt.as_ref().map(|dw| {
+                let (pre_reset, pre_mut) = dw.snapshot_epochs();
+                (dw.id, pre_reset, pre_mut)
+            });
+            if let Some((wid, pre_reset, _)) = pre_tag {
+                let shard = self.content_shard(k);
+                if let Some(hit) = shard.lru.read().get_checked_watched(k, wid, pre_reset) {
+                    shard.hits.fetch_add(1, Ordering::Relaxed);
+                    return WalkLookup::Hit(hit);
+                }
+            }
+            WalkLookup::Miss {
+                key: k.to_string(),
+                dw_opt,
+                pre_tag,
+            }
+        }) {
+            WalkLookup::Hit(hit) => return Ok(hit),
+            WalkLookup::Miss {
+                key,
+                dw_opt,
+                pre_tag,
+            } => (key, dw_opt, pre_tag),
+        };
         let shard = self.content_shard(&key);
         shard.misses.fetch_add(1, Ordering::Relaxed);
         let mut file = fs::File::open(&canon)?;
@@ -1499,14 +1537,12 @@ impl WorkspaceCache {
             && bytes.len() as u64 == size
             && !is_binary_sample(&bytes[..bytes.len().min(8192)])
         {
-            if let (Some(dw), Some((wid, ep))) = (dw_opt, pre_tag) {
-                if dw.active.load(Ordering::Acquire)
-                    && dw.content_epoch.load(Ordering::Acquire) == ep
-                {
+            if let (Some(dw), Some((wid, pre_reset, pre_mut))) = (dw_opt, pre_tag) {
+                if dw.is_unchanged(pre_reset, pre_mut) {
                     shard
                         .lru
                         .write()
-                        .insert(key, size, mtime_ns, wid, ep, bytes.clone());
+                        .insert(key, size, mtime_ns, wid, pre_reset, bytes.clone());
                 }
             } else {
                 shard
@@ -1542,15 +1578,16 @@ impl WorkspaceCache {
 
         let key = lru_key(&canon);
         let dw_opt = self.covering_watcher_for_lkey(&key);
-        let pre_tag = dw_opt
-            .as_ref()
-            .map(|dw| (dw.id, dw.content_epoch.load(Ordering::Acquire)));
+        let pre_tag = dw_opt.as_ref().map(|dw| {
+            let (pre_reset, pre_mut) = dw.snapshot_epochs();
+            (dw.id, pre_reset, pre_mut)
+        });
         let shard = self.content_shard(&key);
 
         let unwatched_peek = {
             let guard = shard.lru.read();
-            if let Some((wid, cur_ep)) = pre_tag {
-                if let Some(res) = guard.get_search_checked_watched(&key, wid, cur_ep) {
+            if let Some((wid, pre_reset, _)) = pre_tag {
+                if let Some(res) = guard.get_search_checked_watched(&key, wid, pre_reset) {
                     match res {
                         SearchReadResult::SkipBinary if text_mode => None,
                         other => {
@@ -1588,14 +1625,12 @@ impl WorkspaceCache {
                 let mut probe = [0u8; 8192];
                 let n = std::io::Read::read(&mut file, &mut probe)?;
                 if is_binary_sample(&probe[..n]) {
-                    if let (Some(dw), Some((wid, ep))) = (dw_opt, pre_tag) {
-                        if dw.active.load(Ordering::Acquire)
-                            && dw.content_epoch.load(Ordering::Acquire) == ep
-                        {
+                    if let (Some(dw), Some((wid, pre_reset, pre_mut))) = (dw_opt, pre_tag) {
+                        if dw.is_unchanged(pre_reset, pre_mut) {
                             shard
                                 .lru
                                 .write()
-                                .insert_binary(key, size, mtime_ns, wid, ep);
+                                .insert_binary(key, size, mtime_ns, wid, pre_reset);
                         }
                     } else {
                         shard.lru.write().insert_binary(key, size, mtime_ns, 0, 0);
@@ -1620,14 +1655,12 @@ impl WorkspaceCache {
         let is_bin = is_binary_sample(&raw[..raw.len().min(8192)]);
         if is_bin {
             if raw.len() as u64 == size {
-                if let (Some(dw), Some((wid, ep))) = (&dw_opt, pre_tag) {
-                    if dw.active.load(Ordering::Acquire)
-                        && dw.content_epoch.load(Ordering::Acquire) == ep
-                    {
+                if let (Some(dw), Some((wid, pre_reset, pre_mut))) = (&dw_opt, pre_tag) {
+                    if dw.is_unchanged(pre_reset, pre_mut) {
                         shard
                             .lru
                             .write()
-                            .insert_binary(key, size, mtime_ns, wid, ep);
+                            .insert_binary(key, size, mtime_ns, wid, pre_reset);
                     }
                 } else {
                     shard.lru.write().insert_binary(key, size, mtime_ns, 0, 0);
@@ -1643,12 +1676,12 @@ impl WorkspaceCache {
 
         let bytes = Arc::new(raw);
         if bytes.len() as u64 == size {
-            if let (Some(dw), Some((wid, ep))) = (dw_opt, pre_tag) {
-                if dw.active.load(Ordering::Acquire) && dw.content_epoch.load(Ordering::Acquire) == ep {
+            if let (Some(dw), Some((wid, pre_reset, pre_mut))) = (dw_opt, pre_tag) {
+                if dw.is_unchanged(pre_reset, pre_mut) {
                     shard
                         .lru
                         .write()
-                        .insert(key, size, mtime_ns, wid, ep, bytes.clone());
+                        .insert(key, size, mtime_ns, wid, pre_reset, bytes.clone());
                 }
             } else {
                 shard
@@ -1662,21 +1695,150 @@ impl WorkspaceCache {
         Ok(SearchReadResult::Bytes(bytes))
     }
 
+    fn snapshot_active_watchers(&self) -> Vec<(String, String, Arc<DirWatcher>, u64, u64)> {
+        let watchers = self.watchers.read();
+        watchers
+            .iter()
+            .filter(|wr| {
+                wr.watcher.active.load(Ordering::Acquire)
+                    && !wr.watcher.stop.load(Ordering::Acquire)
+            })
+            .map(|wr| {
+                let (pre_reset, pre_mut) = wr.watcher.snapshot_epochs();
+                (
+                    wr.lkey.clone(),
+                    wr.lkey_slash.clone(),
+                    wr.watcher.clone(),
+                    pre_reset,
+                    pre_mut,
+                )
+            })
+            .collect()
+    }
+
+    fn validate_batch_path(
+        p: &Path,
+        size: u64,
+        mtime_ns: u128,
+        watchers_snap: &[(String, String, Arc<DirWatcher>, u64, u64)],
+    ) -> Option<(usize, String, Arc<DirWatcher>, u64, u64)> {
+        let raw_meta = fs::symlink_metadata(p).ok()?;
+        if raw_meta.file_type().is_symlink() || (raw_meta.file_attributes() & 0x0400) != 0 {
+            return None;
+        }
+        let canon = canonical_key(p);
+        let meta = if canon == p {
+            raw_meta
+        } else {
+            fs::symlink_metadata(&canon).ok()?
+        };
+        if meta.file_type().is_symlink()
+            || (meta.file_attributes() & 0x0400) != 0
+            || !meta.is_file()
+            || metadata_sig(&meta) != (size, mtime_ns)
+        {
+            return None;
+        }
+        let key = lru_key(&canon);
+        let key_clean = key.trim_end_matches('\\');
+        let mut best_dw: Option<(usize, &Arc<DirWatcher>, u64, u64)> = None;
+        for (root_lkey, root_slash, dw, pre_reset, pre_mut) in watchers_snap {
+            if lkey_is_under(key_clean, root_lkey, root_slash) {
+                let plen = root_lkey.len();
+                if best_dw.as_ref().is_none_or(|(bl, _, _, _)| plen > *bl) {
+                    best_dw = Some((plen, dw, *pre_reset, *pre_mut));
+                }
+            }
+        }
+        let (_, dw, pre_reset, pre_mut) = best_dw?;
+        if !dw.is_unchanged(pre_reset, pre_mut) {
+            return None;
+        }
+        let idx = content_shard_index(&key);
+        Some((idx, key, dw.clone(), pre_reset, pre_mut))
+    }
+
+    fn validate_batch_sharded<T, V, F>(
+        items: Vec<T>,
+        watchers_snap: &[(String, String, Arc<DirWatcher>, u64, u64)],
+        validate_one: F,
+    ) -> ([Vec<V>; CACHE_SHARD_COUNT], bool)
+    where
+        T: Send,
+        V: Send,
+        F: Fn(T, &[(String, String, Arc<DirWatcher>, u64, u64)]) -> Option<(usize, V)> + Sync,
+    {
+        const PARALLEL_THRESHOLD: usize = 128;
+        let workers = if items.len() >= PARALLEL_THRESHOLD {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(4)
+        } else {
+            1
+        };
+
+        if workers <= 1 {
+            let mut by_shard: [Vec<V>; CACHE_SHARD_COUNT] = std::array::from_fn(|_| Vec::new());
+            let mut any = false;
+            for item in items {
+                if let Some((idx, v)) = validate_one(item, watchers_snap) {
+                    by_shard[idx].push(v);
+                    any = true;
+                }
+            }
+            return (by_shard, any);
+        }
+
+        let mut items = items;
+        let chunk_size = items.len().div_ceil(workers);
+        let mut chunks: Vec<Vec<T>> = Vec::with_capacity(workers);
+        while !items.is_empty() {
+            let take = chunk_size.min(items.len());
+            chunks.push(items.drain(..take).collect());
+        }
+
+        let partials: Vec<[Vec<V>; CACHE_SHARD_COUNT]> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunks
+                .into_iter()
+                .map(|chunk| {
+                    let validate_ref = &validate_one;
+                    s.spawn(move || {
+                        let mut local: [Vec<V>; CACHE_SHARD_COUNT] =
+                            std::array::from_fn(|_| Vec::new());
+                        for item in chunk {
+                            if let Some((idx, v)) = validate_ref(item, watchers_snap) {
+                                local[idx].push(v);
+                            }
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| std::array::from_fn(|_| Vec::new())))
+                .collect()
+        });
+
+        let mut by_shard: [Vec<V>; CACHE_SHARD_COUNT] = std::array::from_fn(|_| Vec::new());
+        let mut any = false;
+        for partial in partials {
+            for (dst, mut src) in by_shard.iter_mut().zip(partial) {
+                if !src.is_empty() {
+                    any = true;
+                    dst.append(&mut src);
+                }
+            }
+        }
+        (by_shard, any)
+    }
+
     pub fn put_file_bytes_batch(&self, items: Vec<(PathBuf, u64, u128, Arc<Vec<u8>>)>) {
         if !self.is_enabled() || items.is_empty() {
             return;
         }
-        let watchers_snap: Vec<(String, String, Arc<DirWatcher>)> = {
-            let watchers = self.watchers.read();
-            watchers
-                .iter()
-                .filter(|wr| {
-                    wr.watcher.active.load(Ordering::Acquire)
-                        && !wr.watcher.stop.load(Ordering::Acquire)
-                })
-                .map(|wr| (wr.lkey.clone(), wr.lkey_slash.clone(), wr.watcher.clone()))
-                .collect()
-        };
+        let watchers_snap = self.snapshot_active_watchers();
         if watchers_snap.is_empty() {
             return;
         }
@@ -1686,70 +1848,34 @@ impl WorkspaceCache {
             size: u64,
             mtime_ns: u128,
             dw: Arc<DirWatcher>,
-            ep_before: u64,
+            pre_reset: u64,
+            pre_mut: u64,
             bytes: Arc<Vec<u8>>,
         }
-        let mut by_shard: [Vec<ValidatedBatchItem>; CACHE_SHARD_COUNT] =
-            std::array::from_fn(|_| Vec::new());
-        let mut any_validated = false;
 
-        for (p, size, mtime_ns, bytes) in items {
-            if bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES {
-                continue;
-            }
-            let Ok(raw_meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if raw_meta.file_type().is_symlink() || (raw_meta.file_attributes() & 0x0400) != 0 {
-                continue;
-            }
-            let canon = canonical_key(&p);
-            let meta = if canon == p {
-                raw_meta
-            } else {
-                let Ok(m) = fs::symlink_metadata(&canon) else {
-                    continue;
-                };
-                m
-            };
-            if meta.file_type().is_symlink()
-                || (meta.file_attributes() & 0x0400) != 0
-                || !meta.is_file()
-                || metadata_sig(&meta) != (size, mtime_ns)
-            {
-                continue;
-            }
-            let key = lru_key(&canon);
-            let key_clean = key.trim_end_matches('\\');
-            let mut best_dw: Option<(usize, &Arc<DirWatcher>)> = None;
-            for (root_lkey, root_slash, dw) in &watchers_snap {
-                if lkey_is_under(key_clean, root_lkey, root_slash) {
-                    let plen = root_lkey.len();
-                    if best_dw.as_ref().is_none_or(|(bl, _)| plen > *bl) {
-                        best_dw = Some((plen, dw));
-                    }
+        let (by_shard, any_validated) = Self::validate_batch_sharded(
+            items,
+            &watchers_snap,
+            |(p, size, mtime_ns, bytes), snap| {
+                if bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES {
+                    return None;
                 }
-            }
-            let Some((_, dw)) = best_dw else {
-                continue;
-            };
-            let ep_before = dw.content_epoch.load(Ordering::Acquire);
-            if !dw.active.load(Ordering::Acquire)
-                || dw.content_epoch.load(Ordering::Acquire) != ep_before
-            {
-                continue;
-            }
-            let idx = content_shard_index(&key);
-            by_shard[idx].push(ValidatedBatchItem {
-                key,
-                size,
-                mtime_ns,
-                dw: dw.clone(),
-                ep_before,
-                bytes,
-            });
-            any_validated = true;
-        }
+                let (idx, key, dw, pre_reset, pre_mut) =
+                    Self::validate_batch_path(&p, size, mtime_ns, snap)?;
+                Some((
+                    idx,
+                    ValidatedBatchItem {
+                        key,
+                        size,
+                        mtime_ns,
+                        dw,
+                        pre_reset,
+                        pre_mut,
+                        bytes,
+                    },
+                ))
+            },
+        );
 
         if !any_validated {
             return;
@@ -1760,15 +1886,13 @@ impl WorkspaceCache {
             }
             let mut lru = shard.lru.write();
             for item in batch {
-                if item.dw.active.load(Ordering::Acquire)
-                    && item.dw.content_epoch.load(Ordering::Acquire) == item.ep_before
-                {
+                if item.dw.is_unchanged(item.pre_reset, item.pre_mut) {
                     lru.insert(
                         item.key,
                         item.size,
                         item.mtime_ns,
                         item.dw.id,
-                        item.ep_before,
+                        item.pre_reset,
                         item.bytes,
                     );
                 }
@@ -1780,14 +1904,11 @@ impl WorkspaceCache {
     pub(crate) fn put_watched_walk_bytes_batch(
         &self,
         dw: &Arc<DirWatcher>,
-        ep_before: u64,
+        pre_reset: u64,
+        pre_mut: u64,
         items: Vec<(PathBuf, u64, u128, Arc<Vec<u8>>)>,
     ) {
-        if !self.is_enabled()
-            || items.is_empty()
-            || !dw.active.load(Ordering::Acquire)
-            || dw.content_epoch.load(Ordering::Acquire) != ep_before
-        {
+        if !self.is_enabled() || items.is_empty() || !dw.is_unchanged(pre_reset, pre_mut) {
             return;
         }
         type WalkByteShardItem = (String, u64, u128, Arc<Vec<u8>>);
@@ -1810,19 +1931,15 @@ impl WorkspaceCache {
             if batch.is_empty() {
                 continue;
             }
-            if !dw.active.load(Ordering::Acquire)
-                || dw.content_epoch.load(Ordering::Acquire) != ep_before
-            {
+            if !dw.is_unchanged(pre_reset, pre_mut) {
                 return;
             }
             let mut lru = shard.lru.write();
-            if !dw.active.load(Ordering::Acquire)
-                || dw.content_epoch.load(Ordering::Acquire) != ep_before
-            {
+            if !dw.is_unchanged(pre_reset, pre_mut) {
                 return;
             }
             for (key, size, mtime_ns, bytes) in batch {
-                lru.insert(key, size, mtime_ns, dw.id, ep_before, bytes);
+                lru.insert(key, size, mtime_ns, dw.id, pre_reset, bytes);
             }
         }
     }
@@ -1831,14 +1948,11 @@ impl WorkspaceCache {
     pub(crate) fn put_watched_walk_binary_batch(
         &self,
         dw: &Arc<DirWatcher>,
-        ep_before: u64,
+        pre_reset: u64,
+        pre_mut: u64,
         items: Vec<(PathBuf, u64, u128)>,
     ) {
-        if !self.is_enabled()
-            || items.is_empty()
-            || !dw.active.load(Ordering::Acquire)
-            || dw.content_epoch.load(Ordering::Acquire) != ep_before
-        {
+        if !self.is_enabled() || items.is_empty() || !dw.is_unchanged(pre_reset, pre_mut) {
             return;
         }
         let mut by_shard: [Vec<(String, u64, u128)>; CACHE_SHARD_COUNT] =
@@ -1852,19 +1966,15 @@ impl WorkspaceCache {
             if batch.is_empty() {
                 continue;
             }
-            if !dw.active.load(Ordering::Acquire)
-                || dw.content_epoch.load(Ordering::Acquire) != ep_before
-            {
+            if !dw.is_unchanged(pre_reset, pre_mut) {
                 return;
             }
             let mut lru = shard.lru.write();
-            if !dw.active.load(Ordering::Acquire)
-                || dw.content_epoch.load(Ordering::Acquire) != ep_before
-            {
+            if !dw.is_unchanged(pre_reset, pre_mut) {
                 return;
             }
             for (key, size, mtime_ns) in batch {
-                lru.insert_binary(key, size, mtime_ns, dw.id, ep_before);
+                lru.insert_binary(key, size, mtime_ns, dw.id, pre_reset);
             }
         }
     }
@@ -1873,17 +1983,7 @@ impl WorkspaceCache {
         if !self.is_enabled() || items.is_empty() {
             return;
         }
-        let watchers_snap: Vec<(String, String, Arc<DirWatcher>)> = {
-            let watchers = self.watchers.read();
-            watchers
-                .iter()
-                .filter(|wr| {
-                    wr.watcher.active.load(Ordering::Acquire)
-                        && !wr.watcher.stop.load(Ordering::Acquire)
-                })
-                .map(|wr| (wr.lkey.clone(), wr.lkey_slash.clone(), wr.watcher.clone()))
-                .collect()
-        };
+        let watchers_snap = self.snapshot_active_watchers();
         if watchers_snap.is_empty() {
             return;
         }
@@ -1893,65 +1993,29 @@ impl WorkspaceCache {
             size: u64,
             mtime_ns: u128,
             dw: Arc<DirWatcher>,
-            ep_before: u64,
+            pre_reset: u64,
+            pre_mut: u64,
         }
-        let mut by_shard: [Vec<ValidatedBinaryItem>; CACHE_SHARD_COUNT] =
-            std::array::from_fn(|_| Vec::new());
-        let mut any_validated = false;
 
-        for (p, size, mtime_ns) in items {
-            let Ok(raw_meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if raw_meta.file_type().is_symlink() || (raw_meta.file_attributes() & 0x0400) != 0 {
-                continue;
-            }
-            let canon = canonical_key(&p);
-            let meta = if canon == p {
-                raw_meta
-            } else {
-                let Ok(m) = fs::symlink_metadata(&canon) else {
-                    continue;
-                };
-                m
-            };
-            if meta.file_type().is_symlink()
-                || (meta.file_attributes() & 0x0400) != 0
-                || !meta.is_file()
-                || metadata_sig(&meta) != (size, mtime_ns)
-            {
-                continue;
-            }
-            let key = lru_key(&canon);
-            let key_clean = key.trim_end_matches('\\');
-            let mut best_dw: Option<(usize, &Arc<DirWatcher>)> = None;
-            for (root_lkey, root_slash, dw) in &watchers_snap {
-                if lkey_is_under(key_clean, root_lkey, root_slash) {
-                    let plen = root_lkey.len();
-                    if best_dw.as_ref().is_none_or(|(bl, _)| plen > *bl) {
-                        best_dw = Some((plen, dw));
-                    }
-                }
-            }
-            let Some((_, dw)) = best_dw else {
-                continue;
-            };
-            let ep_before = dw.content_epoch.load(Ordering::Acquire);
-            if !dw.active.load(Ordering::Acquire)
-                || dw.content_epoch.load(Ordering::Acquire) != ep_before
-            {
-                continue;
-            }
-            let idx = content_shard_index(&key);
-            by_shard[idx].push(ValidatedBinaryItem {
-                key,
-                size,
-                mtime_ns,
-                dw: dw.clone(),
-                ep_before,
-            });
-            any_validated = true;
-        }
+        let (by_shard, any_validated) = Self::validate_batch_sharded(
+            items,
+            &watchers_snap,
+            |(p, size, mtime_ns), snap| {
+                let (idx, key, dw, pre_reset, pre_mut) =
+                    Self::validate_batch_path(&p, size, mtime_ns, snap)?;
+                Some((
+                    idx,
+                    ValidatedBinaryItem {
+                        key,
+                        size,
+                        mtime_ns,
+                        dw,
+                        pre_reset,
+                        pre_mut,
+                    },
+                ))
+            },
+        );
 
         if !any_validated {
             return;
@@ -1962,15 +2026,13 @@ impl WorkspaceCache {
             }
             let mut lru = shard.lru.write();
             for item in batch {
-                if item.dw.active.load(Ordering::Acquire)
-                    && item.dw.content_epoch.load(Ordering::Acquire) == item.ep_before
-                {
+                if item.dw.is_unchanged(item.pre_reset, item.pre_mut) {
                     lru.insert_binary(
                         item.key,
                         item.size,
                         item.mtime_ns,
                         item.dw.id,
-                        item.ep_before,
+                        item.pre_reset,
                     );
                 }
             }
@@ -1987,7 +2049,7 @@ impl WorkspaceCache {
         let mut hits = self.trees.hits.load(Ordering::Relaxed);
         let mut misses = self.trees.misses.load(Ordering::Relaxed);
         let mut lru_bytes = 0usize;
-        for shard in &self.contents {
+        for shard in self.contents.iter() {
             lru_bytes = lru_bytes.saturating_add(shard.lru.read().total_bytes);
             hits = hits.saturating_add(shard.hits.load(Ordering::Relaxed));
             misses = misses.saturating_add(shard.misses.load(Ordering::Relaxed));
@@ -1996,19 +2058,51 @@ impl WorkspaceCache {
     }
 }
 
+fn remove_content_under_shards(shards: &[ContentShard; CACHE_SHARD_COUNT], prefix: &str) {
+    for shard in shards.iter() {
+        shard.lru.write().remove_under(prefix);
+    }
+}
+
+fn apply_invalidation_batch_shards(
+    shards: &[ContentShard; CACHE_SHARD_COUNT],
+    files: &[String],
+    prefixes: &[String],
+) {
+    let mut by_shard: [Vec<&str>; CACHE_SHARD_COUNT] = std::array::from_fn(|_| Vec::new());
+    for f in files {
+        by_shard[content_shard_index(f)].push(f.as_str());
+    }
+    let has_prefixes = !prefixes.is_empty();
+    for (shard, shard_files) in shards.iter().zip(by_shard.iter()) {
+        if shard_files.is_empty() && !has_prefixes {
+            continue;
+        }
+        shard
+            .lru
+            .write()
+            .apply_invalidation_batch(shard_files, prefixes);
+    }
+}
+
 struct WatcherExitGuard {
     active: Arc<AtomicBool>,
-    content_ep: Arc<AtomicU64>,
+    reset_ep: Arc<AtomicU64>,
+    mut_seq: Arc<AtomicU64>,
+    settled_seq: Arc<AtomicU64>,
     tree_ep: Arc<AtomicU64>,
     root: PathBuf,
+    contents: Arc<[ContentShard; CACHE_SHARD_COUNT]>,
 }
 
 impl Drop for WatcherExitGuard {
     fn drop(&mut self) {
         self.active.store(false, Ordering::Release);
-        self.content_ep.fetch_add(1, Ordering::AcqRel);
+        self.reset_ep.fetch_add(1, Ordering::AcqRel);
+        self.mut_seq.fetch_add(1, Ordering::AcqRel);
         self.tree_ep.fetch_add(1, Ordering::AcqRel);
-        global().remove_content_under(&lru_key(&self.root));
+        remove_content_under_shards(&self.contents, &lru_key(&self.root));
+        self.settled_seq.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -2052,12 +2146,17 @@ impl Drop for OverlappedIoGuard<'_> {
     }
 }
 
-fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
+fn spawn_dir_watcher(
+    root: PathBuf,
+    contents: Arc<[ContentShard; CACHE_SHARD_COUNT]>,
+) -> Arc<DirWatcher> {
     let id = NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed);
     let active = Arc::new(AtomicBool::new(false));
     let stop = Arc::new(AtomicBool::new(false));
     let tree_epoch = Arc::new(AtomicU64::new(1));
-    let content_epoch = Arc::new(AtomicU64::new(1));
+    let reset_epoch = Arc::new(AtomicU64::new(1));
+    let mutation_seq = Arc::new(AtomicU64::new(1));
+    let settled_seq = Arc::new(AtomicU64::new(1));
 
     let wide: Vec<u16> = root
         .as_os_str()
@@ -2081,7 +2180,9 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             active,
             stop,
             tree_epoch,
-            content_epoch,
+            reset_epoch,
+            mutation_seq,
+            settled_seq,
             stop_event: None,
             thread_handle: Mutex::new(None),
         });
@@ -2094,7 +2195,9 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             active,
             stop,
             tree_epoch,
-            content_epoch,
+            reset_epoch,
+            mutation_seq,
+            settled_seq,
             stop_event: None,
             thread_handle: Mutex::new(None),
         });
@@ -2107,20 +2210,27 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
     let active_t = active.clone();
     let stop_t = stop.clone();
     let tree_ep_t = tree_epoch.clone();
-    let content_ep_t = content_epoch.clone();
+    let reset_ep_t = reset_epoch.clone();
+    let mut_seq_t = mutation_seq.clone();
+    let settled_seq_t = settled_seq.clone();
     let dir_t = dir_handle.clone();
     let io_t = io_event.clone();
     let stop_ev_t = stop_event.clone();
     let root_t = root.clone();
+    let contents_t = contents;
 
     let join_handle = thread::spawn(move || {
         let _exit_guard = WatcherExitGuard {
             active: active_t.clone(),
-            content_ep: content_ep_t.clone(),
+            reset_ep: reset_ep_t.clone(),
+            mut_seq: mut_seq_t.clone(),
+            settled_seq: settled_seq_t.clone(),
             tree_ep: tree_ep_t.clone(),
             root: root_t.clone(),
+            contents: Arc::clone(&contents_t),
         };
         let mut buf = vec![0u32; 16 * 1024]; // 64 KB, 4-byte aligned
+        let mut wide_name: Vec<u16> = Vec::with_capacity(256);
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
             | FILE_NOTIFY_CHANGE_LAST_WRITE
@@ -2155,8 +2265,10 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
                 } else if err == ERROR_NOTIFY_ENUM_DIR {
                     drop(io_guard);
                     tree_ep_t.fetch_add(1, Ordering::AcqRel);
-                    content_ep_t.fetch_add(1, Ordering::AcqRel);
-                    global().remove_content_under(&lru_key(&root_t));
+                    reset_ep_t.fetch_add(1, Ordering::AcqRel);
+                    mut_seq_t.fetch_add(1, Ordering::AcqRel);
+                    remove_content_under_shards(&contents_t, &lru_key(&root_t));
+                    settled_seq_t.fetch_add(1, Ordering::AcqRel);
                     continue;
                 } else {
                     if !armed_sent {
@@ -2184,16 +2296,20 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             if got == 0 {
                 if unsafe { GetLastError() } == ERROR_NOTIFY_ENUM_DIR {
                     tree_ep_t.fetch_add(1, Ordering::AcqRel);
-                    content_ep_t.fetch_add(1, Ordering::AcqRel);
-                    global().remove_content_under(&lru_key(&root_t));
+                    reset_ep_t.fetch_add(1, Ordering::AcqRel);
+                    mut_seq_t.fetch_add(1, Ordering::AcqRel);
+                    remove_content_under_shards(&contents_t, &lru_key(&root_t));
+                    settled_seq_t.fetch_add(1, Ordering::AcqRel);
                     continue;
                 }
                 break;
             }
             if returned == 0 {
                 tree_ep_t.fetch_add(1, Ordering::AcqRel);
-                content_ep_t.fetch_add(1, Ordering::AcqRel);
-                global().remove_content_under(&lru_key(&root_t));
+                reset_ep_t.fetch_add(1, Ordering::AcqRel);
+                mut_seq_t.fetch_add(1, Ordering::AcqRel);
+                remove_content_under_shards(&contents_t, &lru_key(&root_t));
+                settled_seq_t.fetch_add(1, Ordering::AcqRel);
                 continue;
             }
 
@@ -2221,23 +2337,30 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
                 if name_end > ret_len {
                     break;
                 }
-                let mut wide_name = Vec::with_capacity(name_len / 2);
+                wide_name.clear();
                 for chunk in buf_bytes[name_start..name_end].as_chunks::<2>().0 {
                     wide_name.push(u16::from_le_bytes([chunk[0], chunk[1]]));
                 }
                 let rel = OsString::from_wide(&wide_name);
                 let full_changed = root_t.join(&rel);
                 let raw_key = lru_key(&full_changed);
-                let canon_key = lru_key(&canonical_key(&full_changed));
+                let skip_canon =
+                    action == FILE_ACTION_REMOVED || action == FILE_ACTION_RENAMED_OLD_NAME;
+                let canon_key = if skip_canon {
+                    None
+                } else {
+                    let ck = lru_key(&canonical_key(&full_changed));
+                    (ck != raw_key).then_some(ck)
+                };
                 if action == FILE_ACTION_MODIFIED {
-                    modified_keys.push(raw_key.clone());
-                    if canon_key != raw_key {
-                        modified_keys.push(canon_key);
+                    modified_keys.push(raw_key);
+                    if let Some(ck) = canon_key {
+                        modified_keys.push(ck);
                     }
                 } else {
-                    prefix_keys.push(raw_key.clone());
-                    if canon_key != raw_key {
-                        prefix_keys.push(canon_key);
+                    prefix_keys.push(raw_key);
+                    if let Some(ck) = canon_key {
+                        prefix_keys.push(ck);
                     }
                 }
 
@@ -2259,7 +2382,7 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             }
 
             if !modified_keys.is_empty() || !prefix_keys.is_empty() {
-                content_ep_t.fetch_add(1, Ordering::AcqRel);
+                mut_seq_t.fetch_add(1, Ordering::AcqRel);
             }
             if structural_change {
                 tree_ep_t.fetch_add(1, Ordering::AcqRel);
@@ -2269,7 +2392,8 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
                 modified_keys.dedup();
                 prefix_keys.sort();
                 prefix_keys.dedup();
-                global().apply_invalidation_batch(&modified_keys, &prefix_keys);
+                apply_invalidation_batch_shards(&contents_t, &modified_keys, &prefix_keys);
+                settled_seq_t.fetch_add(1, Ordering::AcqRel);
             }
         }
     });
@@ -2281,7 +2405,9 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
         active,
         stop,
         tree_epoch,
-        content_epoch,
+        reset_epoch,
+        mutation_seq,
+        settled_seq,
         stop_event: Some(stop_event),
         thread_handle: Mutex::new(Some(join_handle)),
     })
@@ -2446,7 +2572,7 @@ mod tests {
 
         // Mutate file on disk so batch metadata is stale.
         fs::write(&file, "newer_content_different_len\n").unwrap();
-        dw.content_epoch.fetch_add(1, Ordering::AcqRel);
+        dw.mutation_seq.fetch_add(1, Ordering::AcqRel);
         cache.put_file_bytes_batch(vec![(
             file.clone(),
             old_sz,
@@ -2628,17 +2754,17 @@ mod tests {
         assert!(cache.get_cached_bytes(&f_bin).is_some());
 
         // Overwrite with binary bytes containing NUL; watcher invalidation is
-        // async, so wait (bounded) for the epoch bump before reading back.
-        let ep_before = dw.content_epoch.load(Ordering::Acquire);
+        // async, so wait (bounded) for settled_seq AFTER eviction completes.
+        let seq_before = dw.settled_seq.load(Ordering::Acquire);
         fs::write(&f_bin, [0u8, 1, 2, 3]).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while dw.content_epoch.load(Ordering::Acquire) == ep_before
+        while dw.settled_seq.load(Ordering::Acquire) == seq_before
             && std::time::Instant::now() < deadline
         {
             thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(
-            dw.content_epoch.load(Ordering::Acquire) != ep_before,
+            dw.settled_seq.load(Ordering::Acquire) != seq_before,
             "watcher did not invalidate after binary rewrite"
         );
         let bin_read = cache.read_file_for_watched_walk(&f_bin).unwrap();
@@ -3012,7 +3138,7 @@ mod tests {
         assert_eq!(&*cache.read_file_for_watched_walk(&via).unwrap(), b"outside_v1\n");
         assert!(cache.probe_raw_watched_bytes(&via).is_none());
         assert!(cache.get_cached_bytes(&link).is_none());
-        dw.content_epoch.fetch_add(1, Ordering::AcqRel);
+        dw.reset_epoch.fetch_add(1, Ordering::AcqRel);
         assert!(cache.probe_raw_watched_bytes(&note).is_none());
         assert!(cache.get_cached_bytes(&note).is_none());
         assert_eq!(&*cache.read_file_for_watched_walk(&note).unwrap(), b"probe_payload\n");
@@ -3045,25 +3171,34 @@ mod tests {
 
         let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
         let (dw, _) = cache.begin_watched_walk(&base).unwrap();
-        let ep = dw.content_epoch.load(Ordering::Acquire);
+        let (reset_ep, mut_seq) = dw.snapshot_epochs();
         let (s1, m1) = metadata_sig(&fs::metadata(&f1).unwrap());
         let (s2, m2) = metadata_sig(&fs::metadata(&f2).unwrap());
 
-        // Stale epoch is rejected cleanly without polluting LRU
+        // Stale epoch/seq is rejected cleanly without polluting LRU
         cache.put_watched_walk_bytes_batch(
             &dw,
-            ep + 99,
+            reset_ep + 99,
+            mut_seq,
+            vec![(f1.clone(), s1, m1, Arc::new(b"stale\n".to_vec()))],
+        );
+        assert!(cache.probe_raw_watched_bytes(&f1).is_none());
+        cache.put_watched_walk_bytes_batch(
+            &dw,
+            reset_ep,
+            mut_seq + 99,
             vec![(f1.clone(), s1, m1, Arc::new(b"stale\n".to_vec()))],
         );
         assert!(cache.probe_raw_watched_bytes(&f1).is_none());
 
-        // Matching epoch inserts text and binary sentinel with zero syscalls
+        // Matching epoch/seq inserts text and binary sentinel with zero syscalls
         cache.put_watched_walk_bytes_batch(
             &dw,
-            ep,
+            reset_ep,
+            mut_seq,
             vec![(f1.clone(), s1, m1, Arc::new(b"fast_walk_ok\n".to_vec()))],
         );
-        cache.put_watched_walk_binary_batch(&dw, ep, vec![(f2.clone(), s2, m2)]);
+        cache.put_watched_walk_binary_batch(&dw, reset_ep, mut_seq, vec![(f2.clone(), s2, m2)]);
 
         assert!(matches!(
             cache.probe_raw_watched_bytes(&f1),
@@ -3108,8 +3243,8 @@ mod tests {
         );
         assert!(cache.stats_summary().3 > hits_before);
 
-        // Epoch bump invalidates watched fast path; read_file_verified falls back cleanly.
-        dw.content_epoch.fetch_add(1, Ordering::AcqRel);
+        // Reset epoch bump invalidates watched fast path; read_file_verified falls back cleanly.
+        dw.reset_epoch.fetch_add(1, Ordering::AcqRel);
         fs::write(&watched_file, "watched_v2_longer\n").unwrap();
         assert_eq!(
             &*cache.read_file_verified(&watched_file).unwrap(),
@@ -3138,5 +3273,63 @@ mod tests {
 
         cache.clear_all();
         let _ = fs::remove_dir_all(&raw);
+    }
+
+    #[test]
+    fn single_file_edit_preserves_zero_syscall_hits_for_sibling_files() {
+        let raw_base = std::env::temp_dir().join(format!(
+            "fastsh_cache_sibling_hit_{}_{}",
+            std::process::id(),
+            NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&raw_base);
+        fs::create_dir_all(&raw_base).unwrap();
+        let base = canonical_key(&raw_base);
+        let f_a = base.join("a.txt");
+        let f_b = base.join("b.txt");
+        fs::write(&f_a, "alpha_v1\n").unwrap();
+        fs::write(&f_b, "beta_v1\n").unwrap();
+
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let (dw, _) = cache.begin_watched_walk(&base).unwrap();
+        let reset_before = dw.reset_epoch.load(Ordering::Acquire);
+        let settled_before = dw.settled_seq.load(Ordering::Acquire);
+
+        assert_eq!(&*cache.read_file_for_watched_walk(&f_a).unwrap(), b"alpha_v1\n");
+        assert_eq!(&*cache.read_file_for_watched_walk(&f_b).unwrap(), b"beta_v1\n");
+        assert!(cache.probe_raw_watched_bytes(&f_a).is_some());
+        assert!(cache.probe_raw_watched_bytes(&f_b).is_some());
+
+        // Edit a.txt externally and wait for watcher settled_seq.
+        fs::write(&f_a, "alpha_v2\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while dw.settled_seq.load(Ordering::Acquire) == settled_before && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_ne!(dw.settled_seq.load(Ordering::Acquire), settled_before);
+        // reset_epoch MUST stay unchanged so untouched sibling b.txt remains a zero-syscall hit!
+        assert_eq!(dw.reset_epoch.load(Ordering::Acquire), reset_before);
+        assert!(
+            cache.probe_raw_watched_bytes(&f_a).is_none(),
+            "modified file a.txt must be evicted"
+        );
+        assert!(
+            matches!(cache.probe_raw_watched_bytes(&f_b), Some(b) if &*b == b"beta_v1\n"),
+            "untouched sibling b.txt must remain a hot zero-syscall hit"
+        );
+
+        // Built-in invalidate_file_mutation on a.txt must bump mutation_seq without bumping reset_epoch.
+        let mut_before = dw.mutation_seq.load(Ordering::Acquire);
+        assert_eq!(&*cache.read_file_for_watched_walk(&f_a).unwrap(), b"alpha_v2\n");
+        fs::write(&f_a, "alpha_v3\n").unwrap();
+        cache.invalidate_file_mutation(&f_a, false);
+        assert_ne!(dw.mutation_seq.load(Ordering::Acquire), mut_before);
+        assert_eq!(dw.reset_epoch.load(Ordering::Acquire), reset_before);
+        assert!(cache.probe_raw_watched_bytes(&f_a).is_none());
+        assert!(matches!(cache.probe_raw_watched_bytes(&f_b), Some(b) if &*b == b"beta_v1\n"));
+
+        cache.unwatch_root(&base);
+        cache.clear_all();
+        let _ = fs::remove_dir_all(&base);
     }
 }

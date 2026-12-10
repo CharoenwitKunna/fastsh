@@ -49,18 +49,29 @@ impl SafeAtomicFile {
                 format!("target '{}' is a directory", dst.display()),
             ));
         }
+        crate::shell::validate_safe_write_path_components(dst, false)?;
 
-        let resolved_dst = match root {
-            Some(r) => {
-                let checked = crate::shell::check_path_within_root(r, dst)
-                    .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
-                if let Ok(clean_root) = crate::shell::canonicalize_clean(r) {
-                    if paths_equal_ci(&checked, &clean_root) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "[blocked by --root: target cannot be root directory]",
-                        ));
-                    }
+        let clean_root = match root {
+            Some(r) => Some(
+                crate::shell::canonicalize_clean(r)
+                    .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e.to_string()))?,
+            ),
+            None => None,
+        };
+
+        let resolved_dst = match clean_root.as_deref() {
+            Some(cr) => {
+                let checked = crate::shell::check_path_within_clean_root(
+                    cr,
+                    dst,
+                    crate::shell::PathAccess::Write,
+                )
+                .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+                if crate::shell::paths_equal_ci(&checked, cr) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "[blocked by --root: target cannot be root directory]",
+                    ));
                 }
                 checked
             }
@@ -102,15 +113,16 @@ impl SafeAtomicFile {
         } else {
             base
         };
+        // Verify sibling parent once when fenced (avoid redundant per-attempt root checks).
+        if let Some(cr) = clean_root.as_deref() {
+            let parent = resolved_dst.parent().unwrap_or(cr);
+            crate::shell::check_path_within_clean_root(cr, parent, crate::shell::PathAccess::Write)
+                .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+        }
         for _ in 0..MAX_TMP_CREATE_ATTEMPTS {
             let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let tmp_name = format!("{base_prefix}.tmp.{pid}-{ms}-{seq}");
-            let candidate_tmp = resolved_dst.with_file_name(tmp_name);
-            let tmp_path = match root {
-                Some(r) => crate::shell::check_path_within_root(r, &candidate_tmp)
-                    .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?,
-                None => candidate_tmp,
-            };
+            let tmp_path = resolved_dst.with_file_name(tmp_name);
 
             match OpenOptions::new()
                 .write(true)
@@ -151,10 +163,25 @@ impl SafeAtomicFile {
     /// Flushes buffered data, closes the file handle, atomically renames temp -> dst
     /// with transient Windows sharing/AV lock backoff, and optionally invalidates
     /// `workspace_cache::global()`. Returns the resolved destination path.
-    pub(crate) fn commit(mut self) -> io::Result<PathBuf> {
+    pub(crate) fn commit(self) -> io::Result<PathBuf> {
+        self.commit_inner(false)
+    }
+
+    /// Durable variant of `commit`: calls `File::sync_all()` (`FlushFileBuffers` on
+    /// Windows) after flushing the `BufWriter` and before closing/renaming.
+    pub(crate) fn commit_durable(self) -> io::Result<PathBuf> {
+        self.commit_inner(true)
+    }
+
+    fn commit_inner(mut self, durable: bool) -> io::Result<PathBuf> {
         if let Some(mut writer) = self.writer.take() {
             writer.flush()?;
-            drop(writer);
+            if durable {
+                let file = writer.into_inner().map_err(|e| e.into_error())?;
+                file.sync_all()?;
+            } else {
+                drop(writer);
+            }
         }
         rename_with_backoff(&self.tmp_path, &self.dst_path)?;
         self.committed = true;
@@ -198,16 +225,20 @@ pub(crate) fn write_atomic_safe(
     file.commit()
 }
 
+/// Durable full-buffer atomic write helper (`sync_all()` before rename, used for config files).
+pub(crate) fn write_atomic_durable(
+    dst: &Path,
+    bytes: &[u8],
+    root: Option<&Path>,
+    invalidate_cache: bool,
+) -> io::Result<PathBuf> {
+    let mut file = SafeAtomicFile::create(dst, root, invalidate_cache)?;
+    file.write_all(bytes)?;
+    file.commit_durable()
+}
+
 pub(crate) fn is_raw_dir_target(raw: &str) -> bool {
-    let trimmed = raw.trim();
-    trimmed == "."
-        || trimmed == ".."
-        || trimmed.ends_with('/')
-        || trimmed.ends_with('\\')
-        || trimmed.ends_with("/.")
-        || trimmed.ends_with("\\.")
-        || trimmed.ends_with("/..")
-        || trimmed.ends_with("\\..")
+    crate::shell::raw_implies_dir_target(raw)
 }
 
 fn is_raw_dir_path(dst: &Path) -> bool {
@@ -216,36 +247,39 @@ fn is_raw_dir_path(dst: &Path) -> bool {
         || is_raw_dir_target(&dst.to_string_lossy())
 }
 
-fn paths_equal_ci(a: &Path, b: &Path) -> bool {
-    let mut ac = a.components();
-    let mut bc = b.components();
-    loop {
-        match (ac.next(), bc.next()) {
-            (None, None) => return true,
-            (Some(x), Some(y)) => {
-                if !x
-                    .as_os_str()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&y.as_os_str().to_string_lossy())
-                {
-                    return false;
-                }
-            }
-            _ => return false,
-        }
-    }
-}
-
 fn is_transient_win_lock(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(5 | 32 | 33))
+}
+
+#[cfg(windows)]
+fn is_readonly_file(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_READONLY: u32 = 0x0001;
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| (m.file_attributes() & FILE_ATTRIBUTE_READONLY) != 0)
 }
 
 fn rename_with_backoff(tmp_path: &Path, dst_path: &Path) -> io::Result<()> {
     let mut attempt = 0usize;
     loop {
+        if let Ok(meta) = fs::symlink_metadata(dst_path) {
+            if crate::shell::fence::is_reparse_or_symlink(&meta) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "refusing atomic rename onto symlink/reparse point '{}'",
+                        dst_path.display()
+                    ),
+                ));
+            }
+        }
         match fs::rename(tmp_path, dst_path) {
             Ok(()) => return Ok(()),
             Err(err) if is_transient_win_lock(&err) && attempt < RENAME_BACKOFF_MS.len() => {
+                #[cfg(windows)]
+                if err.raw_os_error() == Some(5) && is_readonly_file(dst_path) {
+                    return Err(err);
+                }
                 std::thread::sleep(Duration::from_millis(RENAME_BACKOFF_MS[attempt]));
                 attempt += 1;
             }
@@ -450,5 +484,46 @@ mod tests {
         assert_eq!(&*v2, b"cached_v2\n");
 
         cache.unwatch_root(&canon_dir);
+    }
+
+    #[test]
+    fn write_atomic_rejects_ads_device_and_fast_fails_readonly() {
+        let dir = TempTestDir::new("ads_dev_ro");
+        let ads = dir.path.join("note.txt:hidden");
+        assert!(write_atomic_safe(&ads, b"x", None, false).is_err());
+
+        let dev = dir.path.join("NUL.txt");
+        assert!(write_atomic_safe(&dev, b"x", None, false).is_err());
+
+        let con = dir.path.join("CON");
+        assert!(write_atomic_safe(&con, b"x", None, false).is_err());
+
+        let durable = dir.path.join("durable.json");
+        write_atomic_durable(&durable, b"{\"ok\":true}", None, false)
+            .expect("write_atomic_durable should succeed");
+        assert_eq!(fs::read(&durable).unwrap(), b"{\"ok\":true}");
+
+        // Read-only target must fail fast without sleeping through transient lock backoff.
+        let ro = dir.path.join("readonly.txt");
+        fs::write(&ro, b"initial").unwrap();
+        let mut perms = fs::metadata(&ro).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&ro, perms).unwrap();
+
+        let t0 = std::time::Instant::now();
+        let res = write_atomic_safe(&ro, b"overwrite", None, false);
+        let elapsed = t0.elapsed();
+
+        // Restore writable bit so TempTestDir Drop can clean up cleanly.
+        let mut perms2 = fs::metadata(&ro).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms2.set_readonly(false);
+        let _ = fs::set_permissions(&ro, perms2);
+
+        assert!(res.is_err(), "expected error overwriting readonly file");
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "readonly overwrite should fast-fail without retry backoff, took {elapsed:?}"
+        );
     }
 }

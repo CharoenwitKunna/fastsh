@@ -8,7 +8,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -216,13 +216,65 @@ struct CachedPathEntry {
     resolved: PathBuf,
     /// Directories checked (in search order up to and including the directory containing `resolved`)
     /// paired with their observed modification timestamp (ns) to detect shadowing/staleness.
+    /// For global (`store_cwd == ""`) entries, caller `cwd` is excluded so local shadowing is
+    /// checked against the active caller's `cwd` instead of freezing caller1's `cwd`.
     prefix_dirs: Vec<(PathBuf, Option<u128>)>,
 }
 
-type PathCacheKey = (u64, String, String, String);
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct PathCacheKey {
+    path_hash: u64,
+    pathext_key: String,
+    cwd_key: String,
+    cmd_key: String,
+}
+
+trait PathCacheLookup {
+    fn key_parts(&self) -> (u64, &str, &str, &str);
+}
+
+impl PathCacheLookup for PathCacheKey {
+    fn key_parts(&self) -> (u64, &str, &str, &str) {
+        (
+            self.path_hash,
+            &self.pathext_key,
+            &self.cwd_key,
+            &self.cmd_key,
+        )
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn PathCacheLookup + 'a> for PathCacheKey {
+    fn borrow(&self) -> &(dyn PathCacheLookup + 'a) {
+        self
+    }
+}
+
+impl PartialEq for dyn PathCacheLookup + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn PathCacheLookup + '_ {}
+
+impl Hash for dyn PathCacheLookup + '_ {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+struct BorrowedPathKey<'a>(u64, &'a str, &'a str, &'a str);
+
+impl PathCacheLookup for BorrowedPathKey<'_> {
+    fn key_parts(&self) -> (u64, &str, &str, &str) {
+        (self.0, self.1, self.2, self.3)
+    }
+}
+
 type PathCacheMap = HashMap<PathCacheKey, CachedPathEntry>;
 
-static PATH_CACHE: OnceLock<Mutex<PathCacheMap>> = OnceLock::new();
+static PATH_CACHE: OnceLock<parking_lot::RwLock<PathCacheMap>> = OnceLock::new();
 static ENV_CACHE: OnceLock<HashMap<OsString, OsString>> = OnceLock::new();
 
 /// Returns a borrowed reference to the cached process environment snapshot (zero cloning).
@@ -353,56 +405,51 @@ pub fn resolve_executable(
         .unwrap_or(false);
     let cwd_key = cwd.to_string_lossy().to_ascii_lowercase();
     let cmd_key = raw.to_ascii_lowercase();
-    let cache = PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(mut guard) = cache.lock() {
-        // Check cwd-specific hit BEFORE global entry so local tools shadow PATH.
-        let hit_key = if let Some(entry) = guard.get(&(
-            path_hash,
-            pathext_key.clone(),
-            cwd_key.clone(),
-            cmd_key.clone(),
-        )) {
-            Some((
-                (
-                    path_hash,
-                    pathext_key.clone(),
-                    cwd_key.clone(),
-                    cmd_key.clone(),
-                ),
-                entry.clone(),
-            ))
+    let cache = PATH_CACHE.get_or_init(|| parking_lot::RwLock::new(HashMap::new()));
+
+    // Phase 1: short read-lock RAM lookup (zero disk syscalls while locked).
+    let candidate_hit: Option<(bool, CachedPathEntry)> = {
+        let guard = cache.read();
+        let cwd_lookup = BorrowedPathKey(path_hash, &pathext_key, &cwd_key, &cmd_key);
+        if let Some(entry) = guard.get(&cwd_lookup as &dyn PathCacheLookup) {
+            Some((true, entry.clone()))
         } else if !path_has_relative {
+            let global_lookup = BorrowedPathKey(path_hash, &pathext_key, "", &cmd_key);
             guard
-                .get(&(
-                    path_hash,
-                    pathext_key.clone(),
-                    String::new(),
-                    cmd_key.clone(),
-                ))
-                .map(|entry| {
-                    (
-                        (
-                            path_hash,
-                            pathext_key.clone(),
-                            String::new(),
-                            cmd_key.clone(),
-                        ),
-                        entry.clone(),
-                    )
-                })
+                .get(&global_lookup as &dyn PathCacheLookup)
+                .map(|entry| (false, entry.clone()))
         } else {
             None
-        };
-        if let Some((full_key, entry)) = hit_key {
-            let dirs_fresh = entry
-                .prefix_dirs
-                .iter()
-                .all(|(dir, old_mt)| dir_mtime_ns(dir) == *old_mt);
-            if dirs_fresh && entry.resolved.is_file() {
-                return Ok(entry.resolved);
-            }
-            guard.remove(&full_key);
         }
+    };
+
+    // Phase 2: lock-free disk stat validation.
+    if let Some((is_cwd_specific, entry)) = candidate_hit {
+        // For global PATH entries, always check whether the current `cwd` shadows PATH locally.
+        if !is_cwd_specific {
+            if let Some(local_hit) = resolve_candidate_in_dir(&cwd.join(cmd_name), &exts) {
+                return Ok(local_hit);
+            }
+        }
+        let dirs_fresh = entry
+            .prefix_dirs
+            .iter()
+            .all(|(dir, old_mt)| dir_mtime_ns(dir) == *old_mt);
+        if dirs_fresh && entry.resolved.is_file() {
+            return Ok(entry.resolved);
+        }
+        let mut guard = cache.write();
+        let stale_key = PathCacheKey {
+            path_hash,
+            pathext_key: pathext_key.clone(),
+            cwd_key: if is_cwd_specific {
+                cwd_key.clone()
+            } else {
+                String::new()
+            },
+            cmd_key: cmd_key.clone(),
+        };
+        guard.remove(&stale_key);
     }
 
     let mut search_dirs: Vec<PathBuf> = Vec::new();
@@ -432,17 +479,25 @@ pub fn resolve_executable(
 
     let resolved = found.ok_or_else(|| format!("{}: command not found", raw))?;
 
-    if let Ok(mut guard) = cache.lock() {
+    {
+        let mut guard = cache.write();
         if guard.len() >= 256 {
             guard.clear();
         }
-        let store_cwd = if resolved.parent() == Some(cwd) || path_has_relative {
-            cwd_key
-        } else {
-            String::new()
-        };
+        let is_global = resolved.parent() != Some(cwd) && !path_has_relative;
+        let store_cwd = if is_global { String::new() } else { cwd_key };
+        // Drop caller's `cwd` (index 0) from global `prefix_dirs` so deleting caller1's
+        // directory does not spuriously invalidate global PATH hits for other cwds.
+        if is_global && !prefix_dirs.is_empty() && prefix_dirs[0].0 == cwd {
+            prefix_dirs.remove(0);
+        }
         guard.insert(
-            (path_hash, pathext_key, store_cwd, cmd_key),
+            PathCacheKey {
+                path_hash,
+                pathext_key,
+                cwd_key: store_cwd,
+                cmd_key,
+            },
             CachedPathEntry {
                 resolved: resolved.clone(),
                 prefix_dirs,
@@ -450,6 +505,79 @@ pub fn resolve_executable(
         );
     }
     Ok(resolved)
+}
+
+/// Resolves ALL matching external executables across `cwd` and `PATH` (for `which -a`).
+#[allow(dead_code)]
+pub fn resolve_all_executables(
+    cmd_name: &OsStr,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Vec<PathBuf> {
+    let raw = cmd_name.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return Vec::new();
+    }
+    let has_sep = raw.contains('/') || raw.contains('\\') || raw.contains(':');
+    let exts = pathext_candidates(env);
+    if has_sep {
+        let p = PathBuf::from(raw.replace('/', "\\"));
+        let candidate = if p.is_absolute() { p } else { cwd.join(p) };
+        return resolve_candidate_in_dir(&candidate, &exts).into_iter().collect();
+    }
+
+    let path_var = env
+        .iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_os_str());
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    search_dirs.push(cwd.to_path_buf());
+    if let Some(pv) = path_var {
+        for seg in std::env::split_paths(pv) {
+            if seg.as_os_str().is_empty() {
+                continue;
+            }
+            let dir = if seg.is_absolute() { seg } else { cwd.join(seg) };
+            if !search_dirs.iter().any(|d| d == &dir) {
+                search_dirs.push(dir);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for dir in &search_dirs {
+        let candidate = dir.join(cmd_name);
+        let ext_lower = candidate
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| format!(".{}", e.to_ascii_lowercase()));
+        let mut try_push = |p: PathBuf| {
+            if p.is_file() {
+                let key = p.to_string_lossy().to_ascii_lowercase();
+                if seen.insert(key) {
+                    out.push(p);
+                }
+            }
+        };
+        match ext_lower.as_deref() {
+            Some(ext) if is_win32_runnable_ext(ext) => {
+                try_push(candidate.clone());
+                for pathext in &exts {
+                    try_push(PathBuf::from(format!("{}{}", candidate.display(), pathext)));
+                }
+            }
+            _ => {
+                for pathext in &exts {
+                    try_push(PathBuf::from(format!("{}{}", candidate.display(), pathext)));
+                }
+                if ext_lower.is_none() {
+                    try_push(candidate);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
@@ -2436,5 +2564,46 @@ mod tests {
         let b3 = build_env_block_cached(&env2);
         assert!(!Arc::ptr_eq(&b1, &b3), "mutated env map must rebuild block");
         assert_ne!(*b1, *b3);
+    }
+
+    #[test]
+    fn path_cache_local_cwd_shadows_global_hit() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_path_shadow_{}",
+            std::process::id()
+        ));
+        let dir_global = base.join("global_bin");
+        let dir_cwd1 = base.join("cwd1");
+        let dir_cwd2 = base.join("cwd2");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&dir_global).unwrap();
+        std::fs::create_dir_all(&dir_cwd1).unwrap();
+        std::fs::create_dir_all(&dir_cwd2).unwrap();
+
+        let tool_name = "fastsh_shadow_probe_tool";
+        let global_cmd = dir_global.join(format!("{tool_name}.cmd"));
+        let local_cmd = dir_cwd2.join(format!("{tool_name}.cmd"));
+        std::fs::write(&global_cmd, "@echo global\r\n").unwrap();
+        std::fs::write(&local_cmd, "@echo local\r\n").unwrap();
+
+        let mut env = HashMap::new();
+        env.insert(OsString::from("PATH"), dir_global.as_os_str().to_os_string());
+        env.insert(OsString::from("PATHEXT"), OsString::from(".CMD;.EXE"));
+
+        // First lookup from cwd1 caches the global hit under store_cwd == "".
+        let r1 = resolve_executable(OsStr::new(tool_name), &dir_cwd1, &env).unwrap();
+        assert_eq!(
+            r1.to_string_lossy().to_ascii_lowercase(),
+            global_cmd.to_string_lossy().to_ascii_lowercase()
+        );
+
+        // Second lookup from cwd2 (which contains a local shadowing binary) must return cwd2's tool!
+        let r2 = resolve_executable(OsStr::new(tool_name), &dir_cwd2, &env).unwrap();
+        assert_eq!(
+            r2.to_string_lossy().to_ascii_lowercase(),
+            local_cmd.to_string_lossy().to_ascii_lowercase()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

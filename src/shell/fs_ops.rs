@@ -17,9 +17,10 @@ use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
 use crate::workspace_cache;
 
 use super::fence::{
-    blocked_root_err, canonicalize_clean, check_path_within_root, check_path_within_root_access,
-    is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci, resolve_arg_path,
-    ExecCtx, PathAccess,
+    blocked_root_err, canonicalize_clean, check_path_within_clean_root, check_path_within_root,
+    is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci, paths_equal_ci,
+    raw_implies_dir_target, raw_trailing_dot_or_space_component, resolve_arg_path,
+    validate_safe_write_path_components, ExecCtx, PathAccess,
 };
 use super::ExecStats;
 
@@ -47,42 +48,163 @@ pub(crate) fn arg_strings(args: &[OsString]) -> Vec<String> {
         .collect()
 }
 
-pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
+fn strip_verbatim_for_display(s: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        std::borrow::Cow::Owned(format!(r"\\{unc}"))
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        std::borrow::Cow::Borrowed(stripped)
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+fn try_strip_prefix_display_ci(base: &Path, path: &Path) -> Option<String> {
     if let Ok(rel) = path.strip_prefix(base) {
         let s = rel.to_string_lossy().replace('\\', "/");
-        return if s.is_empty() { ".".to_string() } else { s };
+        return Some(if s.is_empty() { ".".to_string() } else { s });
     }
-    let b_s = base.to_string_lossy().replace('/', "\\");
+    let b_raw = base.to_string_lossy();
+    let p_raw = path.to_string_lossy();
+    let b_s = strip_verbatim_for_display(&b_raw).replace('/', "\\");
     let b_trim = b_s.trim_end_matches('\\');
-    let p_s = path.to_string_lossy().replace('/', "\\");
+    let p_s = strip_verbatim_for_display(&p_raw).replace('/', "\\");
     let b_low = b_trim.to_ascii_lowercase();
     let p_low = p_s.to_ascii_lowercase();
     if p_low == b_low {
-        return ".".to_string();
+        return Some(".".to_string());
     }
-    if p_low.starts_with(&format!("{b_low}\\")) && p_s.is_char_boundary(b_trim.len() + 1) {
+    if p_low.len() > b_low.len()
+        && p_low.starts_with(&b_low)
+        && p_low.as_bytes()[b_low.len()] == b'\\'
+        && p_s.is_char_boundary(b_trim.len() + 1)
+    {
         let s = p_s[b_trim.len() + 1..].replace('\\', "/");
+        return Some(if s.is_empty() { ".".to_string() } else { s });
+    }
+    // Unicode case-insensitive / namespace-normalized component prefix strip
+    if path_starts_with_ci(path, base) {
+        let base_len = base.components().count();
+        let mut rel = String::new();
+        for comp in path.components().skip(base_len) {
+            if !rel.is_empty() {
+                rel.push('/');
+            }
+            rel.push_str(&comp.as_os_str().to_string_lossy());
+        }
+        return Some(if rel.is_empty() { ".".to_string() } else { rel });
+    }
+    None
+}
+
+/// Root-hoisted display formatter resolved ONCE per directory walk so every walked
+/// entry formats with 0 filesystem syscalls and 0 component loops.
+#[derive(Clone, Debug)]
+pub(crate) enum DisplayPrefix {
+    /// Walk root is `cwd` itself: emit `rel_path` directly (zero alloc when borrowed).
+    SameAsCwd,
+    /// Walk root is strictly under `cwd` (e.g. `src/sub`): emit `<prefix>/<rel_path>`.
+    UnderCwd(String),
+    /// Walk root is outside `cwd` (e.g. `C:/Users/.../registry`): emit `<prefix>/<rel_path>`.
+    External(String),
+}
+
+impl DisplayPrefix {
+    pub(crate) fn resolve(cwd: &Path, walk_root: &Path) -> Self {
+        let root_disp = format_path_display(cwd, walk_root);
+        if root_disp == "." {
+            return Self::SameAsCwd;
+        }
+        // If `format_path_display` produced a relative path (no drive prefix / leading slash),
+        // `walk_root` is strictly inside `cwd`.
+        let is_abs_disp = root_disp.starts_with('/')
+            || root_disp.starts_with("//")
+            || (root_disp.len() >= 2
+                && root_disp.as_bytes()[0].is_ascii_alphabetic()
+                && root_disp.as_bytes()[1] == b':');
+        let trimmed = root_disp.trim_end_matches('/').to_string();
+        if is_abs_disp {
+            Self::External(trimmed)
+        } else {
+            Self::UnderCwd(trimmed)
+        }
+    }
+
+    #[inline]
+    pub(crate) fn format_rel<'a>(&self, rel_from_root: &'a str) -> std::borrow::Cow<'a, str> {
+        let clean_rel = rel_from_root.trim_start_matches('/');
+        match self {
+            Self::SameAsCwd => {
+                if clean_rel.is_empty() || clean_rel == "." {
+                    std::borrow::Cow::Borrowed(".")
+                } else {
+                    std::borrow::Cow::Borrowed(clean_rel)
+                }
+            }
+            Self::UnderCwd(prefix) | Self::External(prefix) => {
+                if clean_rel.is_empty() || clean_rel == "." {
+                    if prefix.len() == 2 && prefix.as_bytes()[1] == b':' {
+                        std::borrow::Cow::Owned(format!("{prefix}/"))
+                    } else {
+                        std::borrow::Cow::Owned(prefix.clone())
+                    }
+                } else {
+                    let mut out = String::with_capacity(prefix.len() + 1 + clean_rel.len());
+                    out.push_str(prefix);
+                    out.push('/');
+                    out.push_str(clean_rel);
+                    std::borrow::Cow::Owned(out)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn format_walk_entry<'a>(
+        &self,
+        walk_root: &Path,
+        entry_path: &Path,
+        cached_rel: Option<&'a str>,
+    ) -> std::borrow::Cow<'a, str> {
+        if let Some(rel) = cached_rel {
+            return self.format_rel(rel);
+        }
+        if let Ok(rel) = entry_path.strip_prefix(walk_root) {
+            let rel_s = rel.to_string_lossy();
+            if rel_s.is_empty() {
+                return self.format_rel("");
+            }
+            if memchr::memchr(b'\\', rel_s.as_bytes()).is_none() {
+                return std::borrow::Cow::Owned(self.format_rel(&rel_s).into_owned());
+            }
+            let norm = rel_s.replace('\\', "/");
+            return std::borrow::Cow::Owned(self.format_rel(&norm).into_owned());
+        }
+        let rel = format_path_display(walk_root, entry_path);
+        std::borrow::Cow::Owned(self.format_rel(&rel).into_owned())
+    }
+}
+
+pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
+    if let Some(rel) = try_strip_prefix_display_ci(base, path) {
+        return rel;
+    }
+    // Skip expensive per-entry `canonicalize_clean` syscalls when `path` cannot be
+    // under `base` (no 8.3 short-name `~` mismatch and no symlink/reparse ambiguity
+    // when components already diverge case-insensitively across Unicode & `\\?\`).
+    let may_have_short_name =
+        base.to_string_lossy().contains('~') || path.to_string_lossy().contains('~');
+    if !may_have_short_name && !path_starts_with_ci(path, base) {
+        let p_raw = path.to_string_lossy();
+        let s = strip_verbatim_for_display(&p_raw).replace('\\', "/");
         return if s.is_empty() { ".".to_string() } else { s };
     }
     if let (Ok(cb), Ok(cp)) = (canonicalize_clean(base), canonicalize_clean(path)) {
-        if let Ok(rel) = cp.strip_prefix(&cb) {
-            let s = rel.to_string_lossy().replace('\\', "/");
-            return if s.is_empty() { ".".to_string() } else { s };
-        }
-        let cb_s = cb.to_string_lossy().replace('/', "\\");
-        let cb_trim = cb_s.trim_end_matches('\\');
-        let cp_s = cp.to_string_lossy().replace('/', "\\");
-        let cb_low = cb_trim.to_ascii_lowercase();
-        let cp_low = cp_s.to_ascii_lowercase();
-        if cp_low == cb_low {
-            return ".".to_string();
-        }
-        if cp_low.starts_with(&format!("{cb_low}\\")) && cp_s.is_char_boundary(cb_trim.len() + 1) {
-            let s = cp_s[cb_trim.len() + 1..].replace('\\', "/");
-            return if s.is_empty() { ".".to_string() } else { s };
+        if let Some(rel) = try_strip_prefix_display_ci(&cb, &cp) {
+            return rel;
         }
     }
-    let s = path.to_string_lossy().replace('\\', "/");
+    let p_raw = path.to_string_lossy();
+    let s = strip_verbatim_for_display(&p_raw).replace('\\', "/");
     if s.is_empty() { ".".to_string() } else { s }
 }
 
@@ -199,6 +321,7 @@ struct LsOpts {
     sort_size: bool,
     sort_time: bool,
     dir_only: bool,
+    classify: bool,
 }
 
 pub(super) fn run_ls_sync(
@@ -208,16 +331,38 @@ pub(super) fn run_ls_sync(
 ) -> Result<(i32, String, String), String> {
     let parsed = PosixArgParser::parse("ls", LS_FLAGS, args, ParseOptions::default())
         .map_err(|e| e.strip_prefix("ls: ").unwrap_or(&e).to_string())?;
+    // Honor POSIX last-flag-wins between `-l` and `-1` when both appear on the command line.
+    let mut long = parsed.has("long");
+    let has_one = parsed.has("one");
+    if long && has_one {
+        let mut last_is_long = long;
+        for arg in args {
+            if arg == "--" {
+                break;
+            }
+            if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
+                for ch in arg[1..].chars() {
+                    if ch == 'l' {
+                        last_is_long = true;
+                    } else if ch == '1' {
+                        last_is_long = false;
+                    }
+                }
+            }
+        }
+        long = last_is_long;
+    }
     let opts = LsOpts {
         all: parsed.has("all"),
         almost_all: parsed.has("almost_all"),
-        long: parsed.has("long"),
+        long,
         human: parsed.has("human"),
         recursive: parsed.has("recursive"),
         reverse: parsed.has("reverse"),
         sort_size: parsed.has("sort_size"),
         sort_time: parsed.has("sort_time"),
         dir_only: parsed.has("dir_only"),
+        classify: parsed.has("classify"),
     };
     let mut targets = parsed.into_positionals();
     if targets.is_empty() {
@@ -257,8 +402,8 @@ pub(super) fn run_ls_sync(
 
     if !files.is_empty() {
         sort_ls_entries(&mut files, opts);
-        for (name, _, meta) in &files {
-            format_ls_entry(&mut out, name, meta, opts);
+        for (name, path, meta) in &files {
+            format_ls_entry(&mut out, name, path, meta, opts);
         }
     }
 
@@ -339,7 +484,7 @@ fn list_dir_recursive(
     sort_ls_entries(&mut entries, opts);
     let mut subdirs = Vec::new();
     for (name, path, meta) in &entries {
-        format_ls_entry(out, name, meta, opts);
+        format_ls_entry(out, name, path, meta, opts);
         if opts.recursive && meta.is_dir() && name != "." && name != ".." {
             let sub_disp = if display == "." {
                 name.clone()
@@ -371,19 +516,57 @@ fn sort_ls_entries(entries: &mut [(String, PathBuf, fs::Metadata)], opts: LsOpts
     });
 }
 
-fn format_ls_entry(out: &mut String, name: &str, meta: &fs::Metadata, opts: LsOpts) {
-    if !opts.long {
-        if meta.is_dir() {
-            out.push_str(&format!("{name}/\n"));
-        } else {
-            out.push_str(&format!("{name}\n"));
+fn ls_is_executable(name: &str, meta: &fs::Metadata) -> bool {
+    if cfg!(windows) {
+        let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "exe" | "cmd" | "bat" | "com" | "ps1"
+        )
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            (meta.permissions().mode() & 0o111) != 0
         }
+        #[cfg(not(unix))]
+        {
+            let _ = (name, meta);
+            false
+        }
+    }
+}
+
+fn format_ls_entry(out: &mut String, name: &str, path: &Path, meta: &fs::Metadata, opts: LsOpts) {
+    let is_sym = (opts.long || opts.classify)
+        && fs::symlink_metadata(path)
+            .map(|sm| is_reparse_or_symlink(&sm))
+            .unwrap_or(false);
+    let suffix = if opts.classify {
+        if is_sym {
+            "@"
+        } else if meta.is_dir() {
+            "/"
+        } else if ls_is_executable(name, meta) {
+            "*"
+        } else {
+            ""
+        }
+    } else if meta.is_dir() {
+        "/"
+    } else {
+        ""
+    };
+    if !opts.long {
+        out.push_str(&format!("{name}{suffix}\n"));
         return;
     }
 
     let kind = if meta.is_dir() {
         'd'
-    } else if meta.is_symlink() {
+    } else if is_sym || meta.is_symlink() {
         'l'
     } else {
         '-'
@@ -403,7 +586,6 @@ fn format_ls_entry(out: &mut String, name: &str, meta: &fs::Metadata, opts: LsOp
         .ok()
         .map(format_system_time)
         .unwrap_or_else(|| "---- -- -- --:--".to_string());
-    let suffix = if meta.is_dir() { "/" } else { "" };
     out.push_str(&format!("{kind}{ro}{ro}{ro} {size_str:>8} {mtime} {name}{suffix}\n"));
 }
 
@@ -1638,8 +1820,23 @@ pub(super) fn run_mkdir_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
     let mut code = 0;
     let mut err = String::new();
     for raw in paths {
+        if raw.is_empty() {
+            err.push_str("mkdir: cannot create directory '': No such file or directory\n");
+            code = 1;
+            continue;
+        }
+        if !parents && raw_trailing_dot_or_space_component(&raw).is_some() {
+            err.push_str(&format!("mkdir: cannot create directory '{raw}': File exists\n"));
+            code = 1;
+            continue;
+        }
         match ctx.resolve_path(cwd, &raw, PathAccess::Write) {
             Ok(clean) => {
+                if let Err(e) = validate_safe_write_path_components(&clean, false) {
+                    err.push_str(&format!("mkdir: {raw}: {e}\n"));
+                    code = 1;
+                    continue;
+                }
                 let res = if parents {
                     fs::create_dir_all(&clean)
                 } else {
@@ -1693,23 +1890,8 @@ pub(super) struct GuardedRmCommand {
     pub ctx: ExecCtx,
 }
 
-/// Returns `Some(".")` or `Some("..")` if `raw`'s final lexical path segment
-/// (ignoring trailing separators and any leading Windows drive prefix like `C:`)
-/// is `.` or `..`.
 fn trailing_dot_component(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim_end_matches(['/', '\\']);
-    let bytes = trimmed.as_bytes();
-    let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        &trimmed[2..]
-    } else {
-        trimmed
-    };
-    let last = without_drive.rsplit(['/', '\\']).next().unwrap_or(without_drive);
-    match last {
-        "." => Some("."),
-        ".." => Some(".."),
-        _ => None,
-    }
+    raw_trailing_dot_or_space_component(raw)
 }
 
 pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
@@ -1749,13 +1931,18 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
+        if let Err(e) = validate_safe_write_path_components(&clean, false) {
+            err.push_str(&format!("rm: {raw}: {e}\n"));
+            code = 1;
+            continue;
+        }
         if clean.parent().is_none() {
             err.push_str(&format!("rm: refusing to remove root directory '{raw}'\n"));
             code = 1;
             continue;
         }
         if let Some(ref root_dir) = ctx.root {
-            if path_starts_with_ci(root_dir, &clean) && path_starts_with_ci(&clean, root_dir) {
+            if paths_equal_ci(root_dir, &clean) {
                 err.push_str(&format!(
                     "[blocked by --root: cannot delete root directory '{raw}' (root: '{}')]\n",
                     root_dir.display()
@@ -1842,6 +2029,21 @@ const CP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("preserve", Some('p'), None),
 ];
 
+fn clear_readonly(path: &Path, mut perms: fs::Permissions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(perms.mode() | 0o200);
+        let _ = fs::set_permissions(path, perms);
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
 pub(super) struct GuardedCpCommand {
     pub ctx: ExecCtx,
 }
@@ -1852,21 +2054,39 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
     };
     let recursive = parsed.has("recursive");
+    let force = parsed.has("force");
+    let preserve = parsed.has("preserve");
     let mut paths = parsed.into_positionals();
     if paths.len() < 2 {
         return (1, String::new(), "cp: missing file operand\n".to_string());
     }
     let dst_raw = paths.pop().unwrap();
+    if dst_raw.is_empty() {
+        return (
+            1,
+            String::new(),
+            "cp: cannot stat '': No such file or directory\n".to_string(),
+        );
+    }
+    let wants_dir = raw_implies_dir_target(&dst_raw);
     let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
     };
+    if let Err(e) = validate_safe_write_path_components(&dst, false) {
+        return (1, String::new(), format!("cp: {dst_raw}: {e}\n"));
+    }
     if paths.len() > 1 && !dst.is_dir() {
         return (1, String::new(), format!("cp: target '{dst_raw}' is not a directory\n"));
     }
     let mut code = 0;
     let mut err = String::new();
     for src_raw in &paths {
+        if src_raw.is_empty() {
+            err.push_str("cp: cannot stat '': No such file or directory\n");
+            code = 1;
+            continue;
+        }
         let src = match ctx.resolve_path(cwd, src_raw, PathAccess::Read) {
             Ok(p) => p,
             Err(msg) => {
@@ -1875,6 +2095,20 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
+        let src_meta = fs::symlink_metadata(&src);
+        let dst_entry_exists = fs::symlink_metadata(&dst).is_ok();
+        if wants_dir && !dst.is_dir() && src_meta.is_ok() {
+            let src_is_real_dir = src_meta
+                .as_ref()
+                .is_ok_and(|m| m.is_dir() && !is_reparse_or_symlink(m));
+            if dst_entry_exists || !src_is_real_dir {
+                err.push_str(&format!(
+                    "cp: cannot create regular file '{dst_raw}': Not a directory\n"
+                ));
+                code = 1;
+                continue;
+            }
+        }
         let target_cand = if dst.is_dir() {
             match src.file_name() {
                 Some(n) => dst.join(n),
@@ -1884,7 +2118,7 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             dst.clone()
         };
         let target = match ctx.root {
-            Some(ref r) => match check_path_within_root_access(r, &target_cand, PathAccess::Write) {
+            Some(ref r) => match check_path_within_clean_root(r, &target_cand, PathAccess::Write) {
                 Ok(p) => p,
                 Err(msg) => {
                     err.push_str(&format!("{msg}\n"));
@@ -1894,8 +2128,13 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             },
             None => target_cand,
         };
+        if let Err(e) = validate_safe_write_path_components(&target, false) {
+            err.push_str(&format!("cp: {src_raw}: {e}\n"));
+            code = 1;
+            continue;
+        }
         if let (Ok(sc), Ok(tc)) = (canonicalize_clean(&src), canonicalize_clean(&target)) {
-            if path_starts_with_ci(&sc, &tc) && path_starts_with_ci(&tc, &sc) {
+            if paths_equal_ci(&sc, &tc) {
                 err.push_str(&format!(
                     "cp: '{src_raw}' and '{}' are the same file\n",
                     target.display()
@@ -1925,7 +2164,46 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 ))
             }
         } else {
-            fs::copy(&src, &target).map(|_| ())
+            let copy_res = if let Ok(tmeta) = fs::symlink_metadata(&target) {
+                if is_reparse_or_symlink(&tmeta) {
+                    if let Some(r) = ctx.root.as_deref() {
+                        if check_path_within_clean_root(r, &target, PathAccess::Write).is_err() {
+                            Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()))
+                        } else {
+                            Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                "refusing to write through destination symlink/junction",
+                            ))
+                        }
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "refusing to write through destination symlink/junction",
+                        ))
+                    }
+                } else {
+                    copy_file_with_force(&src, &target, force)
+                }
+            } else {
+                copy_file_with_force(&src, &target, force)
+            };
+            if copy_res.is_ok() && preserve {
+                if let Ok(src_meta) = fs::metadata(&src) {
+                    if let Ok(mtime) = src_meta.modified() {
+                        if let Ok(tmeta) = fs::metadata(&target) {
+                            let tperms = tmeta.permissions();
+                            if tperms.readonly() {
+                                clear_readonly(&target, tperms);
+                            }
+                        }
+                        if let Ok(f) = fs::File::options().write(true).open(&target) {
+                            let _ = f.set_modified(mtime);
+                        }
+                    }
+                    let _ = fs::set_permissions(&target, src_meta.permissions());
+                }
+            }
+            copy_res
         };
         if let Err(e) = res {
             if recursive || !src.is_dir() {
@@ -1938,6 +2216,26 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         }
     }
     (code, String::new(), err)
+}
+
+fn copy_file_with_force(src: &Path, target: &Path, force: bool) -> io::Result<()> {
+    match fs::copy(src, target) {
+        Ok(_) => Ok(()),
+        Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
+            if let Ok(tmeta) = fs::symlink_metadata(target) {
+                if !tmeta.is_dir() && !is_reparse_or_symlink(&tmeta) {
+                    let perms = tmeta.permissions();
+                    if perms.readonly() {
+                        clear_readonly(target, perms);
+                    }
+                    let _ = fs::remove_file(target);
+                    return fs::copy(src, target).map(|_| ());
+                }
+            }
+            Err(e)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 impl ShellCommand for GuardedCpCommand {
@@ -1955,15 +2253,15 @@ impl ShellCommand for GuardedCpCommand {
 
 fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result<()> {
     if let Some(r) = root {
-        check_path_within_root_access(r, src, PathAccess::Read)
+        check_path_within_clean_root(r, src, PathAccess::Read)
             .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
-        check_path_within_root_access(r, dst, PathAccess::Write)
+        check_path_within_clean_root(r, dst, PathAccess::Write)
             .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
     }
     if let Ok(dst_meta) = fs::symlink_metadata(dst) {
         if is_reparse_or_symlink(&dst_meta) {
             if let Some(r) = root {
-                if check_path_within_root_access(r, dst, PathAccess::Write).is_err() {
+                if check_path_within_clean_root(r, dst, PathAccess::Write).is_err() {
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()));
                 }
             }
@@ -1981,7 +2279,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result
         if is_reparse_or_symlink(&meta) {
             if let Some(r) = root {
                 match canonicalize_clean(&entry_path) {
-                    Ok(canon) if check_path_within_root_access(r, &canon, PathAccess::Read).is_ok() => {}
+                    Ok(canon) if check_path_within_clean_root(r, &canon, PathAccess::Read).is_ok() => {}
                     _ => {
                         return Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()));
                     }
@@ -1991,9 +2289,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result
         }
         let out_path = dst.join(entry.file_name());
         if let Some(r) = root {
-            check_path_within_root_access(r, &entry_path, PathAccess::Read)
+            check_path_within_clean_root(r, &entry_path, PathAccess::Read)
                 .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
-            check_path_within_root_access(r, &out_path, PathAccess::Write)
+            check_path_within_clean_root(r, &out_path, PathAccess::Write)
                 .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
         }
         if meta.is_dir() {
@@ -2001,7 +2299,18 @@ fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result
         } else {
             if let Ok(out_meta) = fs::symlink_metadata(&out_path) {
                 if is_reparse_or_symlink(&out_meta) {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()));
+                    if let Some(r) = root {
+                        if check_path_within_clean_root(r, &out_path, PathAccess::Write).is_err() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                blocked_root_err(),
+                            ));
+                        }
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "refusing to write through destination symlink/junction",
+                    ));
                 }
             }
             fs::copy(&entry_path, &out_path)?;
@@ -2021,6 +2330,7 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
     };
+    let force = parsed.has("force");
     let mut paths = parsed.into_positionals();
     if paths.len() < 2 {
         return (1, String::new(), "mv: missing file operand\n".to_string());
@@ -2033,10 +2343,14 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             "mv: cannot stat '': No such file or directory\n".to_string(),
         );
     }
+    let wants_dir = raw_implies_dir_target(&dst_raw);
     let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
     };
+    if let Err(e) = validate_safe_write_path_components(&dst, false) {
+        return (1, String::new(), format!("mv: {dst_raw}: {e}\n"));
+    }
     if paths.len() > 1 && !dst.is_dir() {
         return (1, String::new(), format!("mv: target '{dst_raw}' is not a directory\n"));
     }
@@ -2063,11 +2377,33 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
+        if src.parent().is_none() {
+            err.push_str(&format!("mv: refusing to move root directory '{src_raw}'\n"));
+            code = 1;
+            continue;
+        }
         if let Some(ref root_dir) = ctx.root {
-            if path_starts_with_ci(root_dir, &src) && path_starts_with_ci(&src, root_dir) {
+            if paths_equal_ci(root_dir, &src) {
                 err.push_str(&format!(
                     "[blocked by --root: cannot move root directory '{src_raw}' (root: '{}')]\n",
                     root_dir.display()
+                ));
+                code = 1;
+                continue;
+            }
+        }
+        let src_meta = fs::symlink_metadata(&src);
+        let src_is_sym = src_meta
+            .as_ref()
+            .map(is_reparse_or_symlink)
+            .unwrap_or(false);
+        let dst_entry_exists = fs::symlink_metadata(&dst).is_ok();
+        if wants_dir && !dst.is_dir() && src_meta.is_ok() {
+            let src_is_real_dir =
+                src_meta.as_ref().is_ok_and(|m| m.is_dir()) && !src_is_sym;
+            if dst_entry_exists || !src_is_real_dir {
+                err.push_str(&format!(
+                    "mv: cannot move '{src_raw}' to '{dst_raw}': Not a directory\n"
                 ));
                 code = 1;
                 continue;
@@ -2082,7 +2418,7 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             dst.clone()
         };
         let target = match ctx.root {
-            Some(ref r) => match check_path_within_root_access(r, &target_cand, PathAccess::Write) {
+            Some(ref r) => match check_path_within_clean_root(r, &target_cand, PathAccess::Write) {
                 Ok(p) => p,
                 Err(msg) => {
                     err.push_str(&format!("{msg}\n"));
@@ -2092,7 +2428,12 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             },
             None => target_cand,
         };
-        if src.is_dir() {
+        if let Err(e) = validate_safe_write_path_components(&target, false) {
+            err.push_str(&format!("mv: {src_raw}: {e}\n"));
+            code = 1;
+            continue;
+        }
+        if src.is_dir() && !src_is_sym {
             if let Ok(sc) = canonicalize_clean(&src) {
                 let tn =
                     canonicalize_clean(&target).unwrap_or_else(|_| normalize_lexical_components(&target));
@@ -2105,9 +2446,6 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 }
             }
         }
-        let src_is_sym = fs::symlink_metadata(&src)
-            .map(|m| is_reparse_or_symlink(&m))
-            .unwrap_or(false);
         let canon_src = if src_is_sym {
             src.parent()
                 .and_then(|p| canonicalize_clean(p).ok())
@@ -2127,12 +2465,28 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         workspace_cache::global().invalidate_file_mutation(&canon_src, true);
         let rename_res = match fs::rename(&src, &target) {
             Ok(()) => Ok(()),
+            Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
+                if let Ok(tmeta) = fs::symlink_metadata(&target) {
+                    if !tmeta.is_dir() && !is_reparse_or_symlink(&tmeta) {
+                        let perms = tmeta.permissions();
+                        if perms.readonly() {
+                            clear_readonly(&target, perms);
+                        }
+                        let _ = fs::remove_file(&target);
+                        fs::rename(&src, &target)
+                    } else {
+                        Err(e)
+                    }
+                } else {
+                    Err(e)
+                }
+            }
             Err(e) if e.raw_os_error() == Some(17) && !src_is_sym => {
                 if src.is_dir() {
                     copy_dir_recursive(&src, &target, ctx.root.as_deref())
                         .and_then(|()| fs::remove_dir_all(&src))
                 } else {
-                    fs::copy(&src, &target).and_then(|_| fs::remove_file(&src))
+                    copy_file_with_force(&src, &target, force).and_then(|_| fs::remove_file(&src))
                 }
             }
             Err(e) => Err(e),

@@ -1,6 +1,6 @@
 mod batch;
 mod exec;
-mod fence;
+pub(crate) mod fence;
 mod fs_ops;
 mod preprocess;
 pub(crate) mod search;
@@ -8,7 +8,7 @@ mod text_ops;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
@@ -17,7 +17,10 @@ pub(crate) use exec::{dispatch_subcommand, lookup_env_ci};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
 pub use exec::{is_builtin_name, run_cli_command_with_root, run_command, run_command_with_root_cancel};
-pub(crate) use fence::{check_path_within_root_access, ExecCtx, PathAccess};
+pub(crate) use fence::{
+    check_path_within_clean_root, check_path_within_root_access, paths_equal_ci,
+    raw_implies_dir_target, validate_safe_write_path_components, ExecCtx, PathAccess,
+};
 #[allow(unused_imports)]
 pub(crate) use fence::resolve_arg_path;
 pub use fence::{
@@ -73,6 +76,15 @@ pub struct SourceRef {
 }
 
 #[derive(Debug, Default)]
+pub(crate) struct ExecMeta {
+    pub web_tag: Option<String>,
+    pub hint: Option<String>,
+    pub source_ref: Option<SourceRef>,
+    pub fallback_pref: Option<crate::encoding::FallbackPreference>,
+    pub raw_stdout_bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Default)]
 pub struct ExecStats {
     pub used_builtin: AtomicBool,
     pub used_external: AtomicBool,
@@ -81,12 +93,8 @@ pub struct ExecStats {
     pub abort_flag: AtomicBool,
     pub(crate) arith_failed: AtomicBool,
     pub(crate) ephemeral: bool,
-    pub web_tag: Mutex<Option<String>>,
-    pub hint: Mutex<Option<String>>,
-    pub source_ref: Mutex<Option<SourceRef>>,
-    pub(crate) fallback_pref: Mutex<Option<crate::encoding::FallbackPreference>>,
+    pub(crate) meta: parking_lot::Mutex<ExecMeta>,
     pub(crate) lossy_replacements: AtomicUsize,
-    pub(crate) raw_stdout_bytes: Mutex<Option<Vec<u8>>>,
     pub web_raw_bytes: AtomicUsize,
     pub web_hits: AtomicUsize,
     pub web_cached_hits: AtomicUsize,
@@ -4227,5 +4235,231 @@ mod tests {
             .unwrap();
         assert_eq!(arith_ops.exit_code, 0, "stderr={}", arith_ops.stderr);
         assert_eq!(arith_ops.stdout.trim(), "1");
+    }
+
+    #[tokio::test]
+    async fn mv_cp_dir_target_safety_and_root_guard() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh_mv_cp_dir_target_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("existing")).unwrap();
+        std::fs::write(dir.join("a.txt"), "alpha\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "beta\n").unwrap();
+        std::fs::write(dir.join("plain_file"), "keep_me\n").unwrap();
+
+        let cwd_s = dir.to_string_lossy().to_string();
+
+        // Trailing slash / backslash / trailing-space / dot into missing dir must fail with ZERO data loss.
+        for cmd in [
+            "mv a.txt missing/",
+            "mv a.txt 'missing\\'",
+            "mv a.txt 'missing/ '",
+            "mv a.txt missing/.",
+            "mv a.txt plain_file/",
+            "cp a.txt missing/",
+            "cp '' out.txt",
+            "mv '' out.txt",
+        ] {
+            let r = run_command_with_root(cmd, Some(&cwd_s), Some(5_000), Some(&dir))
+                .await
+                .unwrap();
+            assert_ne!(r.exit_code, 0, "expected non-zero for `{cmd}`");
+            assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "alpha\n");
+            assert!(!dir.join("missing").exists(), "`{cmd}` must not create `missing`");
+            assert_eq!(
+                std::fs::read_to_string(dir.join("plain_file")).unwrap(),
+                "keep_me\n"
+            );
+        }
+
+        // Missing source error must take precedence over non-existent dir target.
+        let r_missing = run_command_with_root(
+            "mv nonexistent.txt missing/",
+            Some(&cwd_s),
+            Some(5_000),
+            Some(&dir),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_missing.exit_code, 0);
+        assert!(
+            !r_missing.stderr.to_ascii_lowercase().contains("not a directory"),
+            "missing source should report missing source first, got: {}",
+            r_missing.stderr
+        );
+
+        // Moving into an existing directory with trailing slash moves inside it.
+        let r_ok = run_command_with_root("mv a.txt existing/", Some(&cwd_s), Some(5_000), Some(&dir))
+            .await
+            .unwrap();
+        assert_eq!(r_ok.exit_code, 0, "stderr={}", r_ok.stderr);
+        assert!(!dir.join("a.txt").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("existing").join("a.txt")).unwrap(),
+            "alpha\n"
+        );
+
+        // Moving the `--root` directory itself must be blocked.
+        let r_root = run_command_with_root("mv . moved_root", Some(&cwd_s), Some(5_000), Some(&dir))
+            .await
+            .unwrap();
+        assert_ne!(r_root.exit_code, 0, "mv of --root itself must fail");
+        assert!(dir.exists());
+
+        // `xargs -I{} mv {} archive/` when archive/ does not exist must not swallow files.
+        let r_xargs = run_command_with_root(
+            "printf 'b.txt\\n' | xargs -I{} mv {} archive/",
+            Some(&cwd_s),
+            Some(5_000),
+            Some(&dir),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_xargs.exit_code, 0);
+        assert_eq!(std::fs::read_to_string(dir.join("b.txt")).unwrap(), "beta\n");
+        assert!(!dir.join("archive").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn leading_spaces_padded_cwd_and_win32_dot_space_guards() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh_leading_space_dot_{}",
+            std::process::id()
+        ));
+        let sub = dir.join("sub");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.join(" lead.txt"), "leading_ok\n").unwrap();
+        std::fs::write(dir.join("real"), "keep_real\n").unwrap();
+
+        let cwd_s = dir.to_string_lossy().to_string();
+
+        // Leading space file is readable via built-ins without stripping the leading space.
+        let r_cat = run_command_with_root("cat ' lead.txt'", Some(&cwd_s), Some(5_000), Some(&dir))
+            .await
+            .unwrap();
+        assert_eq!(r_cat.exit_code, 0, "stderr={}", r_cat.stderr);
+        assert_eq!(r_cat.stdout, "leading_ok\n");
+
+        // Padded `cwd` parameter under `--root` trims cleanly and succeeds.
+        let padded_sub = format!("  {}  ", sub.to_string_lossy());
+        let r_cwd = run_command_with_root("pwd", Some(&padded_sub), Some(5_000), Some(&dir))
+            .await
+            .unwrap();
+        assert_eq!(r_cwd.exit_code, 0, "stderr={}", r_cwd.stderr);
+        assert!(r_cwd.stdout.to_ascii_lowercase().contains("sub"));
+
+        // Win32 trailing dot / space targets must NOT alias `real`.
+        for cmd in ["rm 'real.'", "rm 'real '", "mv ' lead.txt' 'real.'", "mkdir 'bad.'"] {
+            let r = run_command_with_root(cmd, Some(&cwd_s), Some(5_000), Some(&dir))
+                .await
+                .unwrap();
+            assert_ne!(r.exit_code, 0, "expected error for `{cmd}`");
+            assert_eq!(std::fs::read_to_string(dir.join("real")).unwrap(), "keep_real\n");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unicode_namespace_fence_and_display_prefix_parity() {
+        let p_plain = std::path::Path::new(r"C:\RÉPO\src\lib.rs");
+        let p_verb = std::path::Path::new(r"\\?\C:\répo\src\lib.rs");
+        let p_root = std::path::Path::new(r"C:\répo");
+        assert!(fence::paths_equal_ci(p_plain, p_verb));
+        assert!(fence::path_starts_with_ci(p_plain, p_root));
+        assert!(fence::path_starts_with_ci(p_verb, p_root));
+
+        let disp = format_path_display(p_root, p_plain);
+        assert_eq!(disp, "src/lib.rs");
+        let disp_v = format_path_display(p_root, p_verb);
+        assert_eq!(disp_v, "src/lib.rs");
+
+        // External tree cold vs warm rg output parity.
+        let dir = std::env::temp_dir().join(format!("fastsh_disp_parity_{}", std::process::id()));
+        let cwd_dir = dir.join("work");
+        let ext_dir = dir.join("ext_tree");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+        std::fs::create_dir_all(ext_dir.join("pkg")).unwrap();
+        std::fs::write(ext_dir.join("pkg").join("a.rs"), "fn needle_disp() {}\n").unwrap();
+
+        let cwd_s = cwd_dir.to_string_lossy().to_string();
+        let cmd = format!("rg needle_disp '{}'", ext_dir.to_string_lossy().replace('\\', "/"));
+        let r1 = run_command(&cmd, Some(&cwd_s), Some(5_000)).await.unwrap();
+        let r2 = run_command(&cmd, Some(&cwd_s), Some(5_000)).await.unwrap();
+        assert_eq!(r1.exit_code, 0, "stderr={}", r1.stderr);
+        assert_eq!(r1.stdout, r2.stdout, "cold vs warm display mismatch");
+        assert!(r1.stdout.contains("pkg/a.rs:1:fn needle_disp() {}"));
+
+        crate::workspace_cache::global().unwatch_root(&ext_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn batch_fail_fast_after_any_and_case_insensitive_file_dep() {
+        let batch = run_batch_with_opts(
+            vec![
+                BatchJob {
+                    id: Some("a".into()),
+                    cmd: "echo payload_from_a".into(),
+                    cwd: None,
+                    after: vec![],
+                    after_any: vec![],
+                    timeout_ms: Some(5_000),
+                },
+                BatchJob {
+                    id: Some("b".into()),
+                    cmd: "cat \"$file_a\" && exit 1".into(),
+                    cwd: None,
+                    after: vec!["a".into()],
+                    after_any: vec![],
+                    timeout_ms: Some(5_000),
+                },
+                BatchJob {
+                    id: Some("c".into()),
+                    cmd: "echo should_skip".into(),
+                    cwd: None,
+                    after: vec!["b".into()],
+                    after_any: vec![],
+                    timeout_ms: Some(5_000),
+                },
+                BatchJob {
+                    id: Some("cleanup".into()),
+                    cmd: "echo cleanup_ran".into(),
+                    cwd: None,
+                    after: vec![],
+                    after_any: vec!["b".into()],
+                    timeout_ms: Some(5_000),
+                },
+            ],
+            None,
+            None,
+            true,
+        )
+        .await;
+        let res = batch.results;
+
+        assert_eq!(res.len(), 4);
+        assert_eq!(res[0].as_ref().unwrap().exit_code, 0);
+        let r1 = res[1].as_ref().unwrap();
+        assert!(
+            r1.stdout.contains("payload_from_a"),
+            "case-insensitive $file_a failed: {r1:?}"
+        );
+        assert_eq!(r1.exit_code, 1);
+        let r2_err = res[2].as_ref().unwrap_err();
+        assert!(
+            r2_err.contains("skipped: fail_fast aborted batch")
+                || r2_err.contains("skipped: dependency 'b' failed"),
+            "unexpected skipped err: {r2_err}"
+        );
+        let r3 = res[3].as_ref().unwrap();
+        assert_eq!(r3.exit_code, 0, "after_any cleanup must run under fail_fast: {r3:?}");
+        assert!(r3.stdout.contains("cleanup_ran"));
     }
 }

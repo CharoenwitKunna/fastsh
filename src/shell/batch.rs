@@ -33,6 +33,76 @@ struct JobDone {
     file_val: Option<PathBuf>,
 }
 
+enum DepResolution {
+    Pending,
+    Skip(String),
+    Ready {
+        dep_env: HashMap<OsString, OsString>,
+        dep_allowed_files: Vec<PathBuf>,
+    },
+}
+
+fn resolve_ready_deps(
+    job: &BatchJob,
+    id_map: &HashMap<String, usize>,
+    done_states: &[Option<JobDone>],
+) -> DepResolution {
+    let mut all_ready = true;
+    for dep_id in &job.after {
+        let d_idx = id_map[dep_id];
+        match &done_states[d_idx] {
+            None => all_ready = false,
+            Some(st) if !st.ok => {
+                return DepResolution::Skip(format!("skipped: dependency '{dep_id}' failed"));
+            }
+            Some(_) => {}
+        }
+    }
+    for dep_id in &job.after_any {
+        let d_idx = id_map[dep_id];
+        if done_states[d_idx].is_none() {
+            all_ready = false;
+        }
+    }
+    if !all_ready {
+        return DepResolution::Pending;
+    }
+
+    let mut dep_env: HashMap<OsString, OsString> = HashMap::new();
+    let mut dep_allowed_files: Vec<PathBuf> = Vec::new();
+    let mut seen_files: HashSet<PathBuf> = HashSet::new();
+    for dep_id in job.after.iter().chain(job.after_any.iter()) {
+        let d_idx = id_map[dep_id];
+        if let Some(st) = &done_states[d_idx] {
+            dep_env.insert(
+                OsString::from(format!("OUT_{dep_id}")),
+                OsString::from(&st.out_val),
+            );
+            if let Some(ref fp) = st.file_val {
+                dep_env.insert(
+                    OsString::from(format!("FILE_{dep_id}")),
+                    fp.as_os_str().to_os_string(),
+                );
+                if seen_files.insert(fp.clone()) {
+                    dep_allowed_files.push(fp.clone());
+                }
+            }
+        }
+    }
+    DepResolution::Ready {
+        dep_env,
+        dep_allowed_files,
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct BatchTempCleaner(Arc<parking_lot::Mutex<Vec<PathBuf>>>);
 
 impl Drop for BatchTempCleaner {
@@ -175,16 +245,42 @@ pub async fn run_batch_with_opts_cancel(
     let sem = Arc::new(tokio::sync::Semaphore::new(conc));
     let notify = Arc::new(tokio::sync::Notify::new());
     let aborted = Arc::new(AtomicBool::new(false));
+    let batch_cancel = CancelHandle::new();
+    let _parent_cancel_guard = if fail_fast {
+        cancel.as_ref().map(|parent| {
+            if parent.is_cancelled() {
+                batch_cancel.cancel();
+            }
+            let parent = parent.clone();
+            let child = batch_cancel.clone();
+            AbortOnDrop(tokio::spawn(async move {
+                parent.cancelled().await;
+                child.cancel();
+            }))
+        })
+    } else {
+        None
+    };
     let id_map: Arc<HashMap<String, usize>> = Arc::new(
         jobs.iter()
             .enumerate()
             .filter_map(|(i, j)| j.id.as_ref().map(|id| (id.clone(), i)))
             .collect(),
     );
-    let referenced_ids: Arc<HashSet<usize>> = Arc::new(
+    // Match `FILE_<dep>` case-insensitively because Windows env vars & shell var
+    // names are case-insensitive (`exec.rs` uppercases `$file_a` -> `FILE_A`).
+    let file_referenced_ids: Arc<HashSet<usize>> = Arc::new(
         jobs.iter()
-            .flat_map(|j| j.after.iter().chain(j.after_any.iter()))
-            .filter_map(|dep| id_map.get(dep).copied())
+            .flat_map(|j| {
+                let cmd_upper = j.cmd.to_ascii_uppercase();
+                j.after
+                    .iter()
+                    .chain(j.after_any.iter())
+                    .filter(move |dep| {
+                        cmd_upper.contains(&format!("FILE_{}", dep.to_ascii_uppercase()))
+                    })
+                    .filter_map(|dep| id_map.get(dep).copied())
+            })
             .collect(),
     );
     let temp_files = Arc::new(parking_lot::Mutex::new(Vec::<PathBuf>::new()));
@@ -196,9 +292,10 @@ pub async fn run_batch_with_opts_cancel(
         let sem = sem.clone();
         let notify = notify.clone();
         let aborted = aborted.clone();
+        let batch_cancel = batch_cancel.clone();
         let cancel = cancel.clone();
         let id_map = id_map.clone();
-        let referenced_ids = referenced_ids.clone();
+        let file_referenced_ids = file_referenced_ids.clone();
         let temp_files = temp_files.clone();
         let done_states = done_states.clone();
         let my_idx = job.id.as_ref().and_then(|id| id_map.get(id).copied());
@@ -208,80 +305,60 @@ pub async fn run_batch_with_opts_cancel(
             let mut dep_allowed_files: Vec<PathBuf> = Vec::new();
             let mut skip_reason: Option<String> = None;
             let has_after_any = !job.after_any.is_empty();
+            let job_cancel = if has_after_any {
+                cancel.clone()
+            } else if fail_fast {
+                Some(batch_cancel.clone())
+            } else {
+                cancel.clone()
+            };
 
             if !job.after.is_empty() || has_after_any {
                 loop {
                     let mut notified = std::pin::pin!(notify.notified());
                     notified.as_mut().enable();
-                    {
+                    let resolution = {
                         let guard = done_states.lock();
-                        let mut all_ready = true;
-                        for dep_id in &job.after {
-                            let d_idx = id_map[dep_id];
-                            match &guard[d_idx] {
-                                None => {
-                                    all_ready = false;
-                                }
-                                Some(st) if !st.ok => {
-                                    skip_reason =
-                                        Some(format!("skipped: dependency '{dep_id}' failed"));
-                                    break;
-                                }
-                                Some(st) => {
-                                    dep_env.insert(
-                                        OsString::from(format!("OUT_{dep_id}")),
-                                        OsString::from(&st.out_val),
-                                    );
-                                    if let Some(ref fp) = st.file_val {
-                                        dep_env.insert(
-                                            OsString::from(format!("FILE_{dep_id}")),
-                                            fp.as_os_str().to_os_string(),
-                                        );
-                                        dep_allowed_files.push(fp.clone());
-                                    }
-                                }
-                            }
-                        }
-                        if skip_reason.is_none() {
-                            for dep_id in &job.after_any {
-                                let d_idx = id_map[dep_id];
-                                match &guard[d_idx] {
-                                    None => {
-                                        all_ready = false;
-                                    }
-                                    Some(st) => {
-                                        dep_env.insert(
-                                            OsString::from(format!("OUT_{dep_id}")),
-                                            OsString::from(&st.out_val),
-                                        );
-                                        if let Some(ref fp) = st.file_val {
-                                            dep_env.insert(
-                                                OsString::from(format!("FILE_{dep_id}")),
-                                                fp.as_os_str().to_os_string(),
-                                            );
-                                            dep_allowed_files.push(fp.clone());
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if skip_reason.is_some() || all_ready {
+                        resolve_ready_deps(&job, &id_map, &guard)
+                    };
+                    match resolution {
+                        DepResolution::Ready {
+                            dep_env: ready_env,
+                            dep_allowed_files: ready_files,
+                        } => {
+                            dep_env = ready_env;
+                            dep_allowed_files = ready_files;
                             break;
                         }
+                        DepResolution::Skip(reason) => {
+                            skip_reason = Some(reason);
+                            break;
+                        }
+                        DepResolution::Pending => {}
                     }
                     if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
                         skip_reason = Some("cancelled".to_string());
                         break;
                     }
-                    if fail_fast && !has_after_any && aborted.load(Ordering::Relaxed) {
+                    if fail_fast && !has_after_any && aborted.load(Ordering::Acquire) {
                         skip_reason = Some("skipped: fail_fast aborted batch".to_string());
                         break;
                     }
-                    if let Some(ref c) = cancel {
+                    if let Some(ref c) = job_cancel {
                         tokio::select! {
                             _ = notified => {}
                             _ = c.cancelled() => {
-                                skip_reason = Some("cancelled".to_string());
+                                skip_reason = Some(
+                                    if !cancel.as_ref().is_some_and(CancelHandle::is_cancelled)
+                                        && fail_fast
+                                        && !has_after_any
+                                        && aborted.load(Ordering::Acquire)
+                                    {
+                                        "skipped: fail_fast aborted batch".to_string()
+                                    } else {
+                                        "cancelled".to_string()
+                                    },
+                                );
                                 break;
                             }
                         }
@@ -295,7 +372,7 @@ pub async fn run_batch_with_opts_cancel(
                 Err(reason)
             } else if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
                 Err("cancelled".to_string())
-            } else if fail_fast && !has_after_any && aborted.load(Ordering::Relaxed) {
+            } else if fail_fast && !has_after_any && aborted.load(Ordering::Acquire) {
                 Err("skipped: fail_fast aborted batch".to_string())
             } else {
                 let _permit = sem
@@ -304,7 +381,7 @@ pub async fn run_batch_with_opts_cancel(
                     .map_err(|e| format!("semaphore error: {e}"))?;
                 if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
                     Err("cancelled".to_string())
-                } else if fail_fast && !has_after_any && aborted.load(Ordering::Relaxed) {
+                } else if fail_fast && !has_after_any && aborted.load(Ordering::Acquire) {
                     Err("skipped: fail_fast aborted batch".to_string())
                 } else {
                     run_command_with_root_env_and_files_cancel(
@@ -314,7 +391,7 @@ pub async fn run_batch_with_opts_cancel(
                         root,
                         if dep_env.is_empty() { None } else { Some(&dep_env) },
                         dep_allowed_files,
-                        cancel.clone(),
+                        job_cancel.clone(),
                     )
                     .await
                     .map_err(|e| e.to_string())
@@ -326,21 +403,27 @@ pub async fn run_batch_with_opts_cancel(
                 .map(|r| r.exit_code == 0 && !r.timed_out)
                 .unwrap_or(false);
             if fail_fast && !ok {
-                aborted.store(true, Ordering::Relaxed);
+                aborted.store(true, Ordering::Release);
+                batch_cancel.cancel();
             }
 
             if let Some(idx) = my_idx {
                 let (out_val, file_val) = match &res {
                     Ok(r) => {
                         let trimmed = r.stdout.trim_end().to_string();
-                        let file_opt = if referenced_ids.contains(&idx) || trimmed.len() > 4096 {
-                            crate::output::save_overflow_file(&r.stdout)
-                                .ok()
-                                .map(|p| {
-                                    let canon = canonicalize_clean(&p).unwrap_or(p);
-                                    temp_files.lock().push(canon.clone());
-                                    canon
-                                })
+                        let file_opt = if file_referenced_ids.contains(&idx) {
+                            let payload = r.stdout.clone();
+                            tokio::task::spawn_blocking(move || {
+                                crate::output::save_overflow_file(&payload)
+                                    .ok()
+                                    .map(|p| canonicalize_clean(&p).unwrap_or(p))
+                            })
+                            .await
+                            .ok()
+                            .flatten()
+                            .inspect(|canon| {
+                                temp_files.lock().push(canon.clone());
+                            })
                         } else {
                             None
                         };

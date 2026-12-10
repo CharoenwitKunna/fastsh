@@ -350,27 +350,22 @@ fn d_search(
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
-    stdin: Option<ShellPipeReader>,
+    mut stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     let is_rg = name == "rg";
     let has_stdin = stdin.as_ref().is_some_and(stdin_is_connected);
-    run_with_captured_pipes(ctx, stdin, |mut st, out, err| {
-        match run_search_sync(is_rg, args, cwd, has_stdin, &mut st, Some(env), ctx) {
-            Ok((code, o, e)) => {
-                if !o.is_empty() {
-                    let _ = out.write_all(o.as_bytes());
-                }
-                if !e.is_empty() {
-                    let _ = err.write_all(e.as_bytes());
-                }
-                code
-            }
-            Err((code, e)) => {
-                let _ = err.write_line(&e);
-                code
-            }
-        }
-    })
+    match run_search_sync(
+        is_rg,
+        args,
+        cwd,
+        has_stdin,
+        stdin.as_mut(),
+        Some(env),
+        ctx,
+    ) {
+        Ok((code, o, e)) => (code, o, e),
+        Err((code, e)) => (code, String::new(), format!("{e}\n")),
+    }
 }
 
 fn d_fd(
@@ -832,9 +827,7 @@ fn d_fetch(
             workspace_cache::global().invalidate_file_mutation(&p, true);
         }
     }
-    if let Ok(mut tag) = ctx.stats.web_tag.lock() {
-        *tag = Some(res.web_tag);
-    }
+    ctx.stats.meta.lock().web_tag = Some(res.web_tag);
     ctx.stats.web_hits.fetch_add(1, Ordering::Relaxed);
     ctx.stats
         .web_raw_bytes
@@ -859,9 +852,7 @@ fn d_websearch(
         Err(msg) => return (2, String::new(), format!("{msg}\n")),
     };
     let res = block_on_tokio_future(web::run_websearch_with_env(opts, env));
-    if let Ok(mut tag) = ctx.stats.web_tag.lock() {
-        *tag = Some(res.web_tag);
-    }
+    ctx.stats.meta.lock().web_tag = Some(res.web_tag);
     ctx.stats
         .web_hits
         .fetch_add(res.fetched_pages.max(1), Ordering::Relaxed);
@@ -2924,8 +2915,12 @@ impl ShellCommand for FetchCommand {
                     workspace_cache::global().invalidate_file_mutation(&p, true);
                 }
             }
-            if let Ok(mut tag) = ctx.stats.web_tag.lock() {
-                *tag = Some(res.web_tag);
+            {
+                let mut meta = ctx.stats.meta.lock();
+                meta.web_tag = Some(res.web_tag);
+                if is_single_fetch && !is_piped {
+                    meta.source_ref = res.source_ref;
+                }
             }
             ctx.stats.web_hits.fetch_add(1, Ordering::Relaxed);
             ctx.stats
@@ -2933,11 +2928,6 @@ impl ShellCommand for FetchCommand {
                 .fetch_add(res.original_bytes, Ordering::Relaxed);
             if res.from_cache {
                 ctx.stats.web_cached_hits.fetch_add(1, Ordering::Relaxed);
-            }
-            if is_single_fetch && !is_piped {
-                if let Ok(mut sr) = ctx.stats.source_ref.lock() {
-                    *sr = res.source_ref;
-                }
             }
             write_pipes_async(stdout, stderr, res.stdout.into_bytes(), res.stderr.into_bytes()).await;
             ExecuteResult::from_exit_code(res.exit_code)
@@ -3073,9 +3063,7 @@ impl ShellCommand for WebsearchCommand {
             };
 
             let res = web::run_websearch_with_env(opts, &env).await;
-            if let Ok(mut tag) = stats.web_tag.lock() {
-                *tag = Some(res.web_tag);
-            }
+            stats.meta.lock().web_tag = Some(res.web_tag);
             stats
                 .web_hits
                 .fetch_add(res.fetched_pages.max(1), Ordering::Relaxed);
@@ -3628,9 +3616,18 @@ fn direct_run_output(
         stats.lossy_replacements.load(Ordering::Relaxed),
     );
     let elapsed = start.elapsed();
+    let (raw_stdout_bytes, web_tag, hint, source_ref) = {
+        let mut meta = stats.meta.lock();
+        (
+            meta.raw_stdout_bytes.take(),
+            meta.web_tag.clone(),
+            meta.hint.clone(),
+            meta.source_ref.clone(),
+        )
+    };
     RunOutput {
         stdout,
-        raw_stdout_bytes: stats.raw_stdout_bytes.lock().ok().and_then(|mut g| g.take()),
+        raw_stdout_bytes,
         stderr,
         exit_code,
         elapsed_ms: elapsed.as_millis(),
@@ -3639,9 +3636,9 @@ fn direct_run_output(
         used_external: stats.used_external.load(Ordering::Relaxed),
         reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
         timed_out: stats.timed_out.load(Ordering::Relaxed),
-        web_tag: stats.web_tag.lock().ok().and_then(|g| g.clone()),
-        hint: stats.hint.lock().ok().and_then(|g| g.clone()),
-        source_ref: stats.source_ref.lock().ok().and_then(|g| g.clone()),
+        web_tag,
+        hint,
+        source_ref,
         web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
         web_hits: stats.web_hits.load(Ordering::Relaxed),
         web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
@@ -3792,9 +3789,7 @@ async fn try_direct_external(
                     true,
                     ephemeral,
                 );
-                if let Ok(mut g) = stats_for_ext.raw_stdout_bytes.lock() {
-                    *g = raw_bin;
-                }
+                stats_for_ext.meta.lock().raw_stdout_bytes = raw_bin;
                 let dec_err = crate::encoding::decode_vec_smart(ext.stderr, pref, true);
                 let lost = dec_out.invalid_sequences + dec_err.invalid_sequences;
                 if lost > 0 {
@@ -4155,8 +4150,8 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         (Some(r), None) => r.clone(),
         (Some(r), Some(raw)) if raw.trim().is_empty() => r.clone(),
         (Some(r), Some(raw)) => {
-            let candidate = super::fence::resolve_arg_path(r, raw);
-            match check_path_within_root_access(r, &candidate, PathAccess::Read) {
+            let candidate = super::fence::resolve_arg_path(r, raw.trim());
+            match super::fence::check_path_within_clean_root(r, &candidate, PathAccess::Read) {
                 Ok(ok_path) => ok_path,
                 Err(_) => {
                     return Ok(quick_error_output(
@@ -4464,10 +4459,9 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                     if stats_for_thread.reaped_helpers.load(Ordering::Relaxed) == 0 {
                         stats_for_thread.reaped_helpers.store(1, Ordering::Relaxed);
                     }
-                    if let Ok(mut h) = stats_for_thread.hint.lock() {
-                        if h.is_none() {
-                            *h = Some(BG_SESSION_HINT.to_string());
-                        }
+                    let mut meta = stats_for_thread.meta.lock();
+                    if meta.hint.is_none() {
+                        meta.hint = Some(BG_SESSION_HINT.to_string());
                     }
                     match fg_tracker.as_ref() {
                         Some(t) if t.done_recorded.load(Ordering::SeqCst) => {
@@ -4562,9 +4556,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let elapsed = start.elapsed();
     let elapsed_ms = elapsed.as_millis();
     let elapsed_us = elapsed.as_micros();
-    let web_tag = stats.web_tag.lock().ok().and_then(|g| g.clone());
-    let hint = stats.hint.lock().ok().and_then(|g| g.clone());
-    let source_ref = stats.source_ref.lock().ok().and_then(|g| g.clone());
+    let (web_tag, hint, source_ref) = {
+        let meta = stats.meta.lock();
+        (meta.web_tag.clone(), meta.hint.clone(), meta.source_ref.clone())
+    };
     Ok(RunOutput {
         stdout,
         raw_stdout_bytes,
@@ -4700,9 +4695,7 @@ where
             true,
             ctx.stats.ephemeral,
         );
-        if let Ok(mut g) = ctx.stats.raw_stdout_bytes.lock() {
-            *g = raw_bin;
-        }
+        ctx.stats.meta.lock().raw_stdout_bytes = raw_bin;
         let dec_err = crate::encoding::decode_vec_smart(err_bytes, pref, true);
         ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
         (code, dec_out.text, dec_err.text)

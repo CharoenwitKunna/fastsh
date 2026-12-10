@@ -32,7 +32,7 @@ use crate::workspace_cache::{
 
 use super::exec::dispatch_subcommand;
 use super::fence::{canonicalize_clean, ExecCtx, PathAccess};
-use super::fs_ops::{arg_strings, format_path_display, stdin_is_connected};
+use super::fs_ops::{arg_strings, format_path_display, stdin_is_connected, DisplayPrefix};
 use super::ExecStats;
 
 static ACTIVE_WALKS: AtomicUsize = AtomicUsize::new(0);
@@ -53,7 +53,7 @@ impl WalkPermit {
             .map(|n| n.get())
             .unwrap_or(4);
         let active = ACTIVE_WALKS.load(Ordering::Relaxed).max(1);
-        (cpus / active).clamp(1, 8)
+        (cpus / active).clamp(1, 16)
     }
 }
 impl Drop for WalkPermit {
@@ -80,11 +80,9 @@ pub(super) fn root_has_gitignore(roots: &[PathBuf]) -> bool {
 
 fn emit_skipped_hint(stats: &ExecStats, skipped: usize, flag_hint: &str) {
     if skipped > 0 {
-        if let Ok(mut h) = stats.hint.lock() {
-            *h = Some(format!(
-                "{skipped} hidden/ignored skipped (pass {flag_hint} for all)"
-            ));
-        }
+        stats.meta.lock().hint = Some(format!(
+            "{skipped} hidden/ignored skipped (pass {flag_hint} for all)"
+        ));
     }
 }
 
@@ -221,6 +219,32 @@ pub(crate) struct WalkedFile {
     pub watched: bool,
 }
 
+pub(crate) struct WalkedEntryRef<'a> {
+    pub abs_path: &'a Path,
+    pub rel_path: std::borrow::Cow<'a, str>,
+    pub file_name: &'a str,
+    pub ext_lower: &'a str,
+    pub is_dir: bool,
+    pub is_file: bool,
+    pub is_symlink: bool,
+    pub watched: bool,
+}
+
+impl WalkedEntryRef<'_> {
+    fn to_owned_file(&self) -> WalkedFile {
+        WalkedFile {
+            abs_path: self.abs_path.to_path_buf(),
+            rel_path: self.rel_path.as_ref().to_string(),
+            file_name: self.file_name.to_string(),
+            ext_lower: self.ext_lower.to_string(),
+            is_dir: self.is_dir,
+            is_file: self.is_file,
+            is_symlink: self.is_symlink,
+            watched: self.watched,
+        }
+    }
+}
+
 pub(crate) struct WalkOutcome {
     pub files: Vec<WalkedFile>,
     pub skipped_ignored: usize,
@@ -317,7 +341,7 @@ impl WorkspaceWalk {
             include_root_dir,
             Vec::<WalkedFile>::new,
             |local, entry, _bytes| {
-                local.push(entry.clone());
+                local.push(entry.to_owned_file());
             },
             |mut local| {
                 if !local.is_empty() {
@@ -352,7 +376,7 @@ impl WorkspaceWalk {
     where
         S: Send,
         Init: Fn() -> S + Sync,
-        Visit: Fn(&mut S, &WalkedFile, Option<Arc<Vec<u8>>>) + Sync,
+        Visit: Fn(&mut S, &WalkedEntryRef<'_>, Option<Arc<Vec<u8>>>) + Sync,
         Flush: Fn(S) + Sync,
     {
         if cfg.roots.is_empty() {
@@ -394,18 +418,21 @@ impl WorkspaceWalk {
             };
             if let Some(tree) = hot_tree {
                 let entries = &tree.entries;
+                let tree_root = tree.root.as_path();
                 if !entries.is_empty() {
                     const STEAL_CHUNK: usize = 16;
                     let _permit = WalkPermit::acquire();
                     let workers = _permit.threads().min(entries.len()).max(1);
                     let next_idx = AtomicUsize::new(0);
-                    let cwd_is_root = workspace_cache::paths_equal_ci(cfg.cwd, &tree.root);
+                    // Root-hoisted display formatter resolved ONCE for the entire tree (0 syscalls/entry).
+                    let display_prefix = DisplayPrefix::resolve(cfg.cwd, tree_root);
                     std::thread::scope(|s| {
                         for _ in 0..workers {
                             let init_ref = &init_worker;
                             let visit_ref = &visit;
                             let flush_ref = &flush_worker;
                             let next_ref = &next_idx;
+                            let display_ref = &display_prefix;
                             s.spawn(move || {
                                 let mut state = init_ref();
                                 loop {
@@ -442,16 +469,20 @@ impl WorkspaceWalk {
                                                 continue;
                                             }
                                         }
-                                        let rel = if cwd_is_root && !e.rel_path.is_empty() {
-                                            e.rel_path.clone()
+                                        let rel = if !e.rel_path.is_empty() {
+                                            display_ref.format_rel(&e.rel_path)
                                         } else {
-                                            format_path_display(cfg.cwd, &e.abs_path)
+                                            display_ref.format_walk_entry(
+                                                tree_root,
+                                                &e.abs_path,
+                                                None,
+                                            )
                                         };
-                                        let walked = WalkedFile {
-                                            abs_path: e.abs_path.clone(),
+                                        let walked = WalkedEntryRef {
+                                            abs_path: &e.abs_path,
                                             rel_path: rel,
-                                            file_name: e.file_name.clone(),
-                                            ext_lower: e.ext_lower.clone(),
+                                            file_name: &e.file_name,
+                                            ext_lower: &e.ext_lower,
                                             is_dir: e.is_dir,
                                             is_file: e.is_file,
                                             is_symlink: e.is_symlink,
@@ -484,10 +515,10 @@ impl WorkspaceWalk {
             } else {
                 None
             };
-        let content_epoch_before = walk_ticket
+        let (reset_epoch_before, mutation_seq_before) = walk_ticket
             .as_ref()
-            .map(|(dw, _)| dw.content_epoch.load(Ordering::Acquire))
-            .unwrap_or(0);
+            .map(|(dw, _)| dw.snapshot_epochs())
+            .unwrap_or((0, 0));
         // Only populate the unfiltered `(root, hidden, no_ignore, max_depth)` cache when no glob overrides filter the walk.
         let record_tree = walk_ticket.is_some() && ov.is_none();
         let root_is_canonical = record_tree
@@ -513,6 +544,8 @@ impl WorkspaceWalk {
         let collected_binaries: SharedBinaryProbeRecords = Arc::new(Mutex::new(Vec::new()));
         let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let base_root = cfg.roots[0].clone();
+        let single_root_display: Option<DisplayPrefix> =
+            (cfg.roots.len() == 1).then(|| DisplayPrefix::resolve(cfg.cwd, &base_root));
 
         struct WorkerFlush<'a, S, Flush: Fn(S) + Sync> {
             state: Option<S>,
@@ -573,6 +606,7 @@ impl WorkspaceWalk {
                 let visit_ref = &visit;
                 let saw_reparse_ref = &saw_reparse_dir;
                 let base_root_w = base_root.clone();
+                let root_disp_ref = single_root_display.as_ref();
 
                 Box::new(move |entry| {
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -634,10 +668,26 @@ impl WorkspaceWalk {
                     };
 
                     // Preserve files, symlinks, and non-root directories in the cached snapshot.
+                    let rel_from_base: Option<String> = if record_tree || root_disp_ref.is_some() {
+                        Some(if let Ok(r) = path.strip_prefix(&base_root_w) {
+                            let s = r.to_string_lossy();
+                            if s.is_empty() {
+                                ".".to_string()
+                            } else if memchr::memchr(b'\\', s.as_bytes()).is_none() {
+                                s.into_owned()
+                            } else {
+                                s.replace('\\', "/")
+                            }
+                        } else {
+                            format_path_display(&base_root_w, path)
+                        })
+                    } else {
+                        None
+                    };
                     if record_tree && (is_f || is_l || (is_d && e.depth() > 0)) {
                         wf.local_tree.push(CachedFileEntry {
                             abs_path: path.to_path_buf(),
-                            rel_path: format_path_display(&base_root_w, path),
+                            rel_path: rel_from_base.clone().unwrap_or_default(),
                             file_name: file_name.clone(),
                             ext_lower: ext_lower.clone(),
                             is_dir: is_d,
@@ -658,72 +708,80 @@ impl WorkspaceWalk {
                     }
 
                     let preloaded = if collect_small_bytes && is_f {
-                        fs::File::open(path).ok().and_then(|mut f| {
-                            let m = f.metadata().ok()?;
-                            let is_reparse_file = {
-                                #[cfg(windows)]
-                                {
-                                    (m.file_attributes() & 0x0400) != 0
-                                }
-                                #[cfg(not(windows))]
-                                {
-                                    false
-                                }
-                            };
-                            let can_cache_entry = !is_l
-                                && !e.path_is_symlink()
-                                && !m.file_type().is_symlink()
-                                && !is_reparse_file
-                                && m.is_file();
-                            let (sz, mt) = workspace_cache::metadata_sig(&m);
-                            if sz <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
-                                let mut bytes = Vec::with_capacity(sz as usize);
-                                std::io::Read::take(
-                                    &mut f,
-                                    (workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES + 1) as u64,
-                                )
-                                .read_to_end(&mut bytes)
-                                .ok()?;
-                                if bytes.len() > workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES {
-                                    return None;
-                                }
-                                let arc_bytes = Arc::new(bytes);
-                                if can_cache_entry {
-                                    let sample = &arc_bytes[..arc_bytes.len().min(8192)];
-                                    if workspace_cache::is_binary_sample(sample) {
-                                        wf.local_binaries.push((path.to_path_buf(), sz, mt));
-                                    } else if wf.local_bytes_total < 8 * 1024 * 1024 {
-                                        wf.local_bytes_total += arc_bytes.len();
-                                        wf.local_bytes.push((
-                                            path.to_path_buf(),
-                                            sz,
-                                            mt,
-                                            arc_bytes.clone(),
-                                        ));
+                        if let Some(cached) = cache.probe_raw_watched_bytes(path) {
+                            Some(cached)
+                        } else {
+                            fs::File::open(path).ok().and_then(|mut f| {
+                                let m = f.metadata().ok()?;
+                                let is_reparse_file = {
+                                    #[cfg(windows)]
+                                    {
+                                        (m.file_attributes() & 0x0400) != 0
                                     }
-                                }
-                                Some(arc_bytes)
-                            } else {
-                                if can_cache_entry {
-                                    let mut probe = [0u8; 8192];
-                                    if let Ok(n) = f.read(&mut probe) {
-                                        if workspace_cache::is_binary_sample(&probe[..n]) {
+                                    #[cfg(not(windows))]
+                                    {
+                                        false
+                                    }
+                                };
+                                let can_cache_entry = !is_l
+                                    && !e.path_is_symlink()
+                                    && !m.file_type().is_symlink()
+                                    && !is_reparse_file
+                                    && m.is_file();
+                                let (sz, mt) = workspace_cache::metadata_sig(&m);
+                                if sz <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
+                                    let mut bytes = Vec::with_capacity(sz as usize);
+                                    std::io::Read::take(
+                                        &mut f,
+                                        (workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES + 1) as u64,
+                                    )
+                                    .read_to_end(&mut bytes)
+                                    .ok()?;
+                                    if bytes.len() > workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES {
+                                        return None;
+                                    }
+                                    let arc_bytes = Arc::new(bytes);
+                                    if can_cache_entry {
+                                        let sample = &arc_bytes[..arc_bytes.len().min(8192)];
+                                        if workspace_cache::is_binary_sample(sample) {
                                             wf.local_binaries.push((path.to_path_buf(), sz, mt));
+                                        } else if wf.local_bytes_total < 8 * 1024 * 1024 {
+                                            wf.local_bytes_total += arc_bytes.len();
+                                            wf.local_bytes.push((
+                                                path.to_path_buf(),
+                                                sz,
+                                                mt,
+                                                arc_bytes.clone(),
+                                            ));
                                         }
                                     }
+                                    Some(arc_bytes)
+                                } else {
+                                    if can_cache_entry {
+                                        let mut probe = [0u8; 8192];
+                                        if let Ok(n) = f.read(&mut probe) {
+                                            if workspace_cache::is_binary_sample(&probe[..n]) {
+                                                wf.local_binaries.push((path.to_path_buf(), sz, mt));
+                                            }
+                                        }
+                                    }
+                                    None
                                 }
-                                None
-                            }
-                        })
+                            })
+                        }
                     } else {
                         None
                     };
 
-                    let walked = WalkedFile {
-                        abs_path: path.to_path_buf(),
-                        rel_path: format_path_display(cfg.cwd, path),
-                        file_name,
-                        ext_lower,
+                    let rel = match (root_disp_ref, rel_from_base.as_deref()) {
+                        (Some(dp), Some(r)) => dp.format_rel(r),
+                        _ => std::borrow::Cow::Owned(format_path_display(cfg.cwd, path)),
+                    };
+                    let walked = WalkedEntryRef {
+                        abs_path: path,
+                        rel_path: rel,
+                        file_name: &file_name,
+                        ext_lower: &ext_lower,
                         is_dir: is_d,
                         is_file: is_f,
                         is_symlink: is_l,
@@ -769,12 +827,21 @@ impl WorkspaceWalk {
                 let batch_bins = std::mem::take(
                     &mut *collected_binaries.lock().unwrap_or_else(|e| e.into_inner()),
                 );
-                let epoch_clean = dw.is_active()
-                    && dw.content_epoch.load(Ordering::Acquire) == content_epoch_before;
+                let epoch_clean = dw.is_unchanged(reset_epoch_before, mutation_seq_before);
                 let can_fast_insert = root_is_canonical && !saw_reparse_dir.load(Ordering::Relaxed);
                 if can_fast_insert && epoch_clean {
-                    cache.put_watched_walk_bytes_batch(&dw, content_epoch_before, batch_bytes);
-                    cache.put_watched_walk_binary_batch(&dw, content_epoch_before, batch_bins);
+                    cache.put_watched_walk_bytes_batch(
+                        &dw,
+                        reset_epoch_before,
+                        mutation_seq_before,
+                        batch_bytes,
+                    );
+                    cache.put_watched_walk_binary_batch(
+                        &dw,
+                        reset_epoch_before,
+                        mutation_seq_before,
+                        batch_bins,
+                    );
                 } else if !can_fast_insert || batch_bytes.len() <= 64 {
                     cache.put_file_bytes_batch(batch_bytes);
                     cache.put_binary_batch(batch_bins);
@@ -901,7 +968,15 @@ impl ShellCommand for SearchCommand {
             let mut stdin = context.stdin;
 
             let code = tokio::task::spawn_blocking(move || {
-                match run_search_sync(is_rg, &args, &cwd, has_stdin, &mut stdin, Some(&env), &ctx) {
+                match run_search_sync(
+                    is_rg,
+                    &args,
+                    &cwd,
+                    has_stdin,
+                    Some(&mut stdin),
+                    Some(&env),
+                    &ctx,
+                ) {
                     Ok((code, out, err)) => {
                         if !out.is_empty() {
                             let _ = stdout.write_all(out.as_bytes());
@@ -1251,7 +1326,7 @@ pub(super) fn run_search_sync(
     args: &[String],
     cwd: &Path,
     has_stdin: bool,
-    stdin: &mut ShellPipeReader,
+    stdin: Option<&mut ShellPipeReader>,
     env: Option<&HashMap<OsString, OsString>>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
@@ -1433,10 +1508,12 @@ pub(super) fn run_search_sync(
     // Piped stdin search when no path arguments are given and stdin is connected
     if path_args.is_empty() && has_stdin {
         let mut buf = Vec::new();
-        stdin
-            .clone()
-            .pipe_to(&mut buf)
-            .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?;
+        if let Some(stdin) = stdin {
+            stdin
+                .clone()
+                .pipe_to(&mut buf)
+                .map_err(|e| (2, format!("{cmd_name}: stdin read error: {e}")))?;
+        }
         let line_nums = show_line_numbers.unwrap_or(false);
         let bin_det = if text_mode {
             BinaryDetection::none()
@@ -1590,14 +1667,14 @@ pub(super) fn run_search_sync(
             if quiet && found_any.load(Ordering::Relaxed) {
                 return;
             }
-            let is_explicit = explicit_files.contains(&entry.abs_path);
+            let is_explicit = explicit_files.contains(entry.abs_path);
             let active_searcher = if !text_mode && is_explicit {
                 ws.explicit_searcher.as_mut().unwrap_or(&mut ws.walk_searcher)
             } else {
                 &mut ws.walk_searcher
             };
             match search_one_file(
-                &entry.abs_path,
+                entry.abs_path,
                 &entry.rel_path,
                 preloaded,
                 is_explicit,
@@ -1618,7 +1695,7 @@ pub(super) fn run_search_sync(
                 &found_any,
                 &stats.abort_flag,
             ) {
-                Ok(Some(chunk)) => ws.local.push((entry.rel_path.clone(), chunk)),
+                Ok(Some(chunk)) => ws.local.push((entry.rel_path.to_string(), chunk)),
                 Ok(None) => {}
                 Err(err) => {
                     if is_rg {
@@ -1882,7 +1959,7 @@ fn run_rg_counts(
     globs: &[String],
     types: &[String],
     has_stdin: bool,
-    stdin: &mut ShellPipeReader,
+    stdin: Option<&mut ShellPipeReader>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
     let mut counts = vec![0usize; patterns.len()];
@@ -1901,15 +1978,17 @@ fn run_rg_counts(
         }
         CaseMode::Sensitive => Some(false),
     };
-    let use_ac = fixed_strings && !word_regexp && ac_ci.is_some();
+    let all_ascii = patterns.iter().all(|p| p.is_ascii());
+    let use_ac =
+        fixed_strings && !word_regexp && ac_ci.is_some() && (ac_ci == Some(false) || all_ascii);
     let ac = if use_ac {
         let ci = ac_ci.unwrap();
-        let norm_pats: Vec<String> = if ci {
-            patterns.iter().map(|p| p.to_ascii_lowercase()).collect()
-        } else {
-            patterns.to_vec()
-        };
-        Some((AhoCorasick::new(&norm_pats).map_err(|e| (2, format!("rg: {e}")))?, ci))
+        Some(
+            AhoCorasick::builder()
+                .ascii_case_insensitive(ci)
+                .build(patterns)
+                .map_err(|e| (2, format!("rg: {e}")))?,
+        )
     } else {
         None
     };
@@ -1932,16 +2011,9 @@ fn run_rg_counts(
 
     let count_line = |raw_line: &[u8], acc: &mut [usize], seen: &mut [bool]| {
         let line = trim_crlf_bytes(raw_line);
-        if let Some((ref automaton, ci)) = ac {
+        if let Some(ref automaton) = ac {
             seen.fill(false);
-            let hay_cow;
-            let hay: &[u8] = if ci {
-                hay_cow = line.to_ascii_lowercase();
-                &hay_cow
-            } else {
-                line
-            };
-            for m in automaton.find_overlapping_iter(hay) {
+            for m in automaton.find_overlapping_iter(line) {
                 let pid = m.pattern().as_usize();
                 if !seen[pid] {
                     seen[pid] = true;
@@ -1959,15 +2031,17 @@ fn run_rg_counts(
 
     let mut err_out = String::new();
     if roots.is_empty() && has_stdin {
-        let mut seen = vec![false; patterns.len()];
-        for_each_decoded_line(
-            PipeReaderAdapter(stdin.clone()),
-            encoding_mode,
-            fallback_enc,
-            text_mode,
-            |line| count_line(line, &mut counts, &mut seen),
-        )
-        .map_err(|e| (2, format!("rg: {e}")))?;
+        if let Some(stdin) = stdin {
+            let mut seen = vec![false; patterns.len()];
+            for_each_decoded_line(
+                PipeReaderAdapter(stdin.clone()),
+                encoding_mode,
+                fallback_enc,
+                text_mode,
+                |line| count_line(line, &mut counts, &mut seen),
+            )
+            .map_err(|e| (2, format!("rg: {e}")))?;
+        }
     } else if !roots.is_empty() {
         let walk_cfg = WalkConfig {
             roots,
@@ -2007,7 +2081,7 @@ fn run_rg_counts(
                 let bytes_res = if let Some(b) = preloaded {
                     Ok(SearchReadResult::Bytes(b))
                 } else if entry.watched {
-                    workspace_cache::global().read_or_probe_for_search(&entry.abs_path, text_mode)
+                    workspace_cache::global().read_or_probe_for_search(entry.abs_path, text_mode)
                 } else {
                     Ok(SearchReadResult::StreamFromDisk)
                 };
@@ -2023,7 +2097,7 @@ fn run_rg_counts(
                         );
                         Ok(())
                     }
-                    Ok(SearchReadResult::StreamFromDisk) => File::open(&entry.abs_path).and_then(|file| {
+                    Ok(SearchReadResult::StreamFromDisk) => File::open(entry.abs_path).and_then(|file| {
                         for_each_decoded_line(
                             file,
                             encoding_mode,
@@ -2537,6 +2611,14 @@ pub(super) fn run_find_sync(
     let name_filters = Arc::new(name_filters);
     let path_filters = Arc::new(path_filters);
     let cwd_owned = cwd.to_path_buf();
+    let single_root_prefix = if roots.len() == 1 {
+        Some(Arc::new((
+            roots[0].clone(),
+            DisplayPrefix::resolve(&cwd_owned, &roots[0]),
+        )))
+    } else {
+        None
+    };
 
     struct FlushFind {
         local: Vec<String>,
@@ -2558,6 +2640,7 @@ pub(super) fn run_find_sync(
         let name_filters = name_filters.clone();
         let path_filters = path_filters.clone();
         let cwd_owned = cwd_owned.clone();
+        let single_root_prefix = single_root_prefix.clone();
         let ctx_worker = ctx.clone();
         let mut flush = FlushFind {
             local: Vec::new(),
@@ -2611,7 +2694,11 @@ pub(super) fn run_find_sync(
                 }
             }
 
-            let rel = format_path_display(&cwd_owned, path);
+            let rel = if let Some(ref sr) = single_root_prefix {
+                sr.1.format_walk_entry(&sr.0, path, None).into_owned()
+            } else {
+                format_path_display(&cwd_owned, path)
+            };
             for (neg, pat) in path_filters.iter() {
                 if pat.matches(&rel) == *neg {
                     return WalkState::Continue;
