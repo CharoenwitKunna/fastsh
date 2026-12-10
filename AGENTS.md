@@ -34,8 +34,8 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `src/session.rs` | Background `SessionManager` + `fastsh doctor` |
 | `src/web.rs`, `src/digest.rs`, `src/output.rs`, `src/update.rs` | SChannel HTTPS `fetch` (route-first proxy/WinINET + SSRF guard), `websearch`, `smart_digest`, UTF-8 byte capping & spills, explicit SHA-256-verified `fastsh update [--check]` |
 | `src/atomic_fs.rs` | Shared fenced atomic file writer (`SafeAtomicFile` / `write_atomic_safe`) with transient Windows lock retry |
-| `src/agents.rs` | Canonical `AgentSpec` registry for all 21 supported coding agents |
-| `src/install.rs` | `AgentSpec`-driven 21-agent installer/uninstaller (`--only`, MSIX physical-exe resolution, span-preserving JSONC, Codex/Grok TOML, Hermes/DSH YAML), Win32 Start Menu `.lnk`, MCP-gated `--with-rules` & `PreToolUse` hooks/guards |
+| `src/agents.rs` | Canonical `AgentSpec` registry for all 22 supported coding agents |
+| `src/install.rs` | `AgentSpec`-driven 22-agent installer/uninstaller (`--only`, MSIX physical-exe resolution, span-preserving JSONC, Codex/Grok TOML, Hermes/DSH/Strata YAML), Win32 Start Menu `.lnk`, MCP-gated `--with-rules` & `PreToolUse` hooks/guards |
 | `src/metrics.rs`, `src/ui.rs`, `src/ui.html` | Privacy-safe `metrics.jsonl` (`FASTSH_NO_METRICS=1`, known-verb allowlist, wrapper/preamble-aware attribution, shared `SavingsConfig`, structured alert params), loopback `127.0.0.1` server + CSRF/framing guards, behavioral dashboard |
 
 ---
@@ -54,3 +54,4 @@ cargo build --release --locked
 3. **Invalidate `workspace_cache::global()`** on every file-mutating built-in.
 4. **Never exceed UTF-8 `max_output_bytes`** or split mid-character / leave unclosed code fences.
 5. **Stay dependency-lean & Windows-native:** Use `windows-sys`, Windows SChannel TLS (no OpenSSL/Perl/C toolchains), and zero PII/personal paths/unreleased model names in tests or docs.
+6. **Never block the `LocalSet` thread in built-ins:** Built-in commands must never perform synchronous pipe I/O (`stdout`/`stderr`/`stdin`) or filesystem/PATH I/O directly on the single-threaded `LocalSet` executor; route pipe writes through `write_pipes_async` or offload execution + I/O into `tokio::task::spawn_blocking`.
