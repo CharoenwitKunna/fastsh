@@ -3325,6 +3325,44 @@ mod tests {
     }
 
     #[test]
+    fn slice_degenerate_utf16_bom_edges() {
+        // A lone UTF-16LE BOM counted as one raw line on the pre-streaming
+        // path. It must not read as past EOF. A BOM plus plain ASCII bytes
+        // stays raw too. Real UTF-16LE text still decodes.
+        let base = std::env::temp_dir().join(format!("fastsh_slice_bom16_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
+
+        fs::write(base.join("only.txt"), [0xFF, 0xFE]).unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["only.txt:1-1".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> only.txt:1-1 (of 1) <==\n1: \u{FFFD}\u{FFFD}\n");
+
+        fs::write(base.join("abc.txt"), [0xFF, 0xFE, b'a', b'b', b'c']).unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["abc.txt:1-1".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> abc.txt:1-1 (of 1) <==\n1: \u{FFFD}\u{FFFD}abc\n");
+
+        let mut real = vec![0xFF, 0xFE];
+        for u in "a\nb\nc\n".encode_utf16() {
+            real.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(base.join("real.txt"), &real).unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["real.txt:1-2".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> real.txt:1-2 (of 3) <==\n1: a\n2: b\n");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn outline_strips_utf8_bom_on_line_one_and_jq_respects_abort() {
         let base = std::env::temp_dir().join(format!("fastsh_code_bom_abort_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);

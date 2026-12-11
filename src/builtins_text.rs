@@ -6364,6 +6364,49 @@ mod tests {
     }
 
     #[test]
+    fn line_tools_degenerate_utf16_bom_edges() {
+        // Stdin reader path. A lone UTF-16LE BOM and a BOM plus plain ASCII
+        // stay raw, matching the pre-streaming decode path. Real UTF-16LE
+        // text on stdin still decodes.
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_linetrunc_bom16_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
+
+        let (c, out, _) = run_line_tool("cut", &["-c1-10"], &[0xFF, 0xFE], &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"\xEF\xBF\xBD\xEF\xBF\xBD\n".as_slice()));
+        let (c, out, _) =
+            run_line_tool("cut", &["-c1-10"], &[0xFF, 0xFE, b'a', b'b', b'c'], &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"\xEF\xBF\xBD\xEF\xBF\xBDabc\n".as_slice())
+        );
+        let (c, out, _) = run_line_tool("nl", &[], &[0xFF, 0xFE], &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"     1\t\xEF\xBF\xBD\xEF\xBF\xBD\n".as_slice())
+        );
+
+        let mut real = vec![0xFF, 0xFE];
+        for u in "a\nb\nc\n".encode_utf16() {
+            real.extend_from_slice(&u.to_le_bytes());
+        }
+        let (c, out, _) = run_line_tool("cut", &["-c1-10"], &real, &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"a\nb\nc\n".as_slice()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn awk_field_limit_parity() {
         let base = std::env::temp_dir().join(format!("fastsh_linetrunc_awk_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);

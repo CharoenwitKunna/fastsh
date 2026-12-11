@@ -167,7 +167,10 @@ pub(crate) fn fallback_encoding_from_env_map(
 
 /// Maps a [`FallbackPreference`] to the streaming line decoder plan: explicit preferences
 /// force their encoding, unset uses the active Windows code page as fallback, and disabled
-/// keeps raw bytes. Mirrors the preference handling in [`decode_bytes_smart`].
+/// keeps raw bytes. This only maps the preference. It does not mirror
+/// [`decode_bytes_smart`] decoding. That path returns valid UTF-8 input before any
+/// explicit encoding applies. The streaming decoder forces the explicit encoding
+/// even when the input is valid UTF-8.
 pub(crate) fn streaming_encoding_plan(
     pref: FallbackPreference,
 ) -> (EncodingMode, Option<&'static Encoding>) {
@@ -992,14 +995,25 @@ fn plan_line_decoding(
             }
         }
         EncodingMode::Auto => {
-            if probe.starts_with(&[0xFF, 0xFE]) {
+            // Gate a UTF-16 BOM on the same probe the pre-streaming decode path
+            // used in decode_utf16_if_text, run over the body after the BOM.
+            // An empty body, a plain UTF-8 body with no NUL byte, and a
+            // malformed body fail the probe and stay raw. A lone BOM then
+            // counts as one raw line instead of vanishing at EOF. Real UTF-16
+            // text passes the probe and still decodes.
+            let body_complete = complete || probe.len() < FALLBACK_PROBE_BYTES;
+            if probe.starts_with(&[0xFF, 0xFE])
+                && probe_needs_fallback(&probe[2..], body_complete, UTF_16LE, text_mode)
+            {
                 return LinePlan {
                     active_enc: Some(UTF_16LE),
                     bom_skip: 2,
                     skip_binary: false,
                 };
             }
-            if probe.starts_with(&[0xFE, 0xFF]) {
+            if probe.starts_with(&[0xFE, 0xFF])
+                && probe_needs_fallback(&probe[2..], body_complete, UTF_16BE, text_mode)
+            {
                 return LinePlan {
                     active_enc: Some(UTF_16BE),
                     bom_skip: 2,
@@ -2123,6 +2137,112 @@ mod tests {
             .unwrap();
             assert_eq!(via_reader, expected, "reader path for {bytes:?}");
         }
+    }
+
+    #[test]
+    fn degenerate_utf16_bom_stays_raw_and_real_utf16_decodes() {
+        // The pre-streaming decode path gated UTF-16 BOM handling with
+        // probe_needs_fallback on the body after the BOM. An empty body, a
+        // plain UTF-8 body with no NUL byte, and a malformed body all fail
+        // that probe and stay raw. The streaming plan must do the same, on
+        // both the slice and reader paths and in both text modes. Real
+        // UTF-16LE and UTF-16BE text must still decode.
+        let le_alone: &[u8] = &[0xFF, 0xFE];
+        let le_abc: &[u8] = &[0xFF, 0xFE, b'a', b'b', b'c'];
+        let be_alone: &[u8] = &[0xFE, 0xFF];
+        let be_abc: &[u8] = &[0xFE, 0xFF, b'a', b'b', b'c'];
+        let mut real_le = vec![0xFF, 0xFE];
+        real_le.extend_from_slice(&convert_bytes(b"a\nb\nc\n", UTF_8, UTF_16LE, false).unwrap());
+        let mut real_be = vec![0xFE, 0xFF];
+        real_be.extend_from_slice(&convert_bytes(b"a\nb\nc\n", UTF_8, UTF_16BE, false).unwrap());
+
+        let collect_slice = |bytes: &[u8], text_mode: bool| {
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            for_each_decoded_slice_line(bytes, EncodingMode::Auto, None, text_mode, |l| {
+                out.push(l.to_vec())
+            });
+            out
+        };
+        let collect_reader = |bytes: &[u8], text_mode: bool| {
+            let mut out: Vec<Vec<u8>> = Vec::new();
+            for_each_decoded_line(io::Cursor::new(bytes), EncodingMode::Auto, None, text_mode, |l| {
+                out.push(l.to_vec())
+            })
+            .unwrap();
+            out
+        };
+
+        for text_mode in [true, false] {
+            for bytes in [le_alone, le_abc, be_alone, be_abc] {
+                assert_eq!(collect_slice(bytes, text_mode), vec![bytes.to_vec()], "slice text_mode={text_mode} bytes={bytes:?}");
+                assert_eq!(collect_reader(bytes, text_mode), vec![bytes.to_vec()], "reader text_mode={text_mode} bytes={bytes:?}");
+            }
+            let want: Vec<Vec<u8>> = vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()];
+            assert_eq!(collect_slice(&real_le, text_mode), want, "real LE slice text_mode={text_mode}");
+            assert_eq!(collect_reader(&real_le, text_mode), want, "real LE reader text_mode={text_mode}");
+            assert_eq!(collect_slice(&real_be, text_mode), want, "real BE slice text_mode={text_mode}");
+            assert_eq!(collect_reader(&real_be, text_mode), want, "real BE reader text_mode={text_mode}");
+        }
+
+        // Malformed body: a lone high surrogate after the BOM. The probe
+        // rejects it, so text mode keeps the raw bytes as one segment.
+        let malformed: &[u8] = &[0xFF, 0xFE, 0x00, 0xD8];
+        assert_eq!(collect_slice(malformed, true), vec![malformed.to_vec()]);
+        assert_eq!(collect_reader(malformed, true), vec![malformed.to_vec()]);
+    }
+
+    #[test]
+    fn large_file_head_probe_keeps_raw_segments_past_64kib() {
+        // Pins the streaming head probe decision. The fallback decision is
+        // made from the first 64 KiB only. A large file with a valid UTF-8
+        // head and its first invalid bytes past 64 KiB stays raw, so the
+        // late bytes are lossy replaced downstream instead of being decoded
+        // with the fallback encoding. The pre-streaming path decided at the
+        // first invalid offset and decoded the whole file. Matching that
+        // would need whole file buffering, which defeats streaming.
+        let mut bytes = vec![b'a'; 70_000];
+        bytes.extend_from_slice(&[0xB5, 0xC4]);
+        bytes.extend_from_slice(b"\ntail\n");
+
+        let want_first = format!("{}{}", "a".repeat(70_000), "\u{FFFD}\u{FFFD}");
+        let collect = |mode: EncodingMode, fb: Option<&'static Encoding>, reader: bool| {
+            let mut out: Vec<String> = Vec::new();
+            if reader {
+                for_each_decoded_line_terminated(io::Cursor::new(&bytes), mode, fb, true, |seg, term| {
+                    out.push(line_segment_lossy(seg, term).into_owned());
+                })
+                .unwrap();
+            } else {
+                for_each_decoded_slice_line_terminated(&bytes, mode, fb, true, |seg, term| {
+                    out.push(line_segment_lossy(seg, term).into_owned());
+                });
+            }
+            out
+        };
+        // GBK as the fallback is a deterministic stand-in for a system
+        // console fallback, so the test does not depend on the host code page.
+        for reader in [false, true] {
+            let lines = collect(EncodingMode::Auto, Some(encoding_rs::GBK), reader);
+            assert_eq!(lines.len(), 2, "reader={reader}");
+            assert_eq!(lines[0], want_first, "reader={reader}");
+            assert_eq!(lines[1], "tail", "reader={reader}");
+            assert!(!lines[0].contains('\u{7684}'), "reader={reader}");
+        }
+
+        // The FASTSH_FALLBACK_ENCODING=gbk equivalent goes through the
+        // explicit preference. The head is preserved and a late byte that
+        // is invalid in GBK is lossy replaced.
+        let (mode, fb) = streaming_encoding_plan(FallbackPreference::Explicit(encoding_rs::GBK));
+        let mut raw = vec![b'a'; 70_000];
+        raw.push(0xFF);
+        raw.extend_from_slice(b"\ntail\n");
+        let mut lines: Vec<String> = Vec::new();
+        for_each_decoded_slice_line_terminated(&raw, mode, fb, true, |seg, term| {
+            lines.push(line_segment_lossy(seg, term).into_owned());
+        });
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0], format!("{}\u{FFFD}", "a".repeat(70_000)));
+        assert_eq!(lines[1], "tail");
     }
 
     #[test]
