@@ -16,7 +16,9 @@ use serde_json::Number;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::shell::search::{WalkConfig, WorkspaceWalk};
-use crate::shell::{arg_strings, canonicalize_clean, format_path_display, ExecCtx, PathAccess};
+use crate::shell::{
+    arg_strings, canonicalize_clean, format_path_display, ExecCtx, PathAccess, SegmentPump,
+};
 use crate::workspace_cache;
 
 const MAX_JQ_DEPTH: usize = 64;
@@ -3098,25 +3100,50 @@ pub(crate) fn run_slice_sync(
                 if idx > 0 {
                     out.push('\n');
                 }
-                let decoded =
-                    crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
-                ctx.record_lossy_replacements(decoded.invalid_sequences);
-                let text = decoded.text;
-                let lines: Vec<&str> = text.lines().collect();
-                if lines.is_empty() || start_l > lines.len() {
+                // Stream lines from the cached bytes in one pass: count every line
+                // for the header while keeping only the requested range. This avoids
+                // decoding the whole file to a String and collecting line refs.
+                let pref = ctx.fallback_preference();
+                let (enc_mode, fallback_enc) = crate::encoding::streaming_encoding_plan(pref);
+                let preserve_bom = matches!(pref, crate::encoding::FallbackPreference::Unset);
+                let count_lossy = matches!(pref, crate::encoding::FallbackPreference::Unset);
+                let mut lnum = 0usize;
+                let mut kept: Vec<(usize, String)> = Vec::new();
+                {
+                    let mut on_seg = |seg: &[u8], terminated: bool| {
+                        lnum += 1;
+                        if lnum >= start_l && lnum <= end_l {
+                            let line_cow =
+                                crate::encoding::line_segment_lossy(seg, terminated);
+                            let clean = line_cow.trim_end_matches('\r');
+                            kept.push((lnum, clean.to_string()));
+                        }
+                    };
+                    let mut pump = SegmentPump::new(&mut on_seg, preserve_bom, count_lossy);
+                    let bom = preserve_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+                    pump.begin_target(bom);
+                    crate::encoding::for_each_decoded_slice_line_terminated(
+                        &bytes,
+                        enc_mode,
+                        fallback_enc,
+                        true,
+                        |seg, terminated| pump.segment(seg, terminated),
+                    );
+                    pump.finish_target();
+                    pump.finish_all(ctx);
+                }
+                if lnum == 0 || start_l > lnum {
                     out.push_str(&format!(
-                        "==> {file_str}:{start_l}-{end_l} (of {}, past EOF) <==\n",
-                        lines.len()
+                        "==> {file_str}:{start_l}-{end_l} (of {lnum}, past EOF) <==\n"
                     ));
                     continue;
                 }
                 let s = start_l;
-                let e = end_l.min(lines.len());
-                out.push_str(&format!("==> {file_str}:{s}-{e} (of {}) <==\n", lines.len()));
-                for lnum in s..=e {
-                    let line = lines[lnum - 1].trim_end_matches('\r');
+                let e = end_l.min(lnum);
+                out.push_str(&format!("==> {file_str}:{s}-{e} (of {lnum}) <==\n"));
+                for (n, line) in kept {
                     if show_nums {
-                        out.push_str(&format!("{lnum}: {line}\n"));
+                        out.push_str(&format!("{n}: {line}\n"));
                     } else {
                         out.push_str(&format!("{line}\n"));
                     }
@@ -3206,6 +3233,30 @@ mod tests {
         let (sc, sout, serr) = run_slice_sync(&["m.rs:10-20".into()], &base, &ctx);
         assert_eq!(sc, 0, "err: {serr}");
         assert!(sout.contains("past EOF"));
+
+        // Streaming slice edges: CRLF lines, no trailing newline, empty file,
+        // and a UTF-8 BOM kept on line 1 exactly like the decoded path.
+        fs::write(base.join("crlf.txt"), b"a\r\nb\r\nc").unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["crlf.txt:1-9".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> crlf.txt:1-3 (of 3) <==\n1: a\n2: b\n3: c\n");
+
+        fs::write(base.join("empty.txt"), b"").unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["empty.txt:1-2".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> empty.txt:1-2 (of 0, past EOF) <==\n");
+
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(b"a\nb\n");
+        fs::write(base.join("bom.txt"), &bom).unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["bom.txt:1-1".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> bom.txt:1-1 (of 2) <==\n1: \u{FEFF}a\n");
+
+        fs::write(base.join("bomonly.txt"), [0xEF, 0xBB, 0xBF]).unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["bomonly.txt:1-1".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> bomonly.txt:1-1 (of 1) <==\n1: \u{FEFF}\n");
 
         // jq i64::MIN % -1 must not panic
         let mod_expr = parse_jq_expr("-9223372036854775808 % -1").unwrap();
