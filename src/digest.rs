@@ -109,30 +109,81 @@ pub struct Chunk {
 /// classification, chunk parse, and sub-chunk split entirely. Serialized to a
 /// sidecar next to the cached body and validated by a hash of the body text
 /// it was built from.
+/// Bump when the meaning of any serialized field changes. Sidecars whose
+/// version does not match are dropped at load (fresh analyze fallback), so
+/// same-shape semantic changes across upgrades cannot silently misread.
+pub(crate) const CACHED_STRUCTURE_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct CachedStructure {
+    #[serde(default)]
+    pub version: u32,
     pub kind: DocKind,
     pub chunks: Vec<Chunk>,
     pub sub_chunks: Vec<Chunk>,
+    /// Find-specific chunks built via `classify_doc(text, None)` +
+    /// `parse_chunks`, the exact path fresh `--find` uses. The md-hint
+    /// analyze above selects kinds differently (code suppression is
+    /// hint-gated), so find breadcrumbs require this separate map. Empty
+    /// means absent (old sidecars): find falls back to a fresh build.
+    #[serde(default)]
+    pub find_chunks: Vec<Chunk>,
 }
 
 impl CachedStructure {
     /// Build with the same `md` hint the web query path passes to `analyze`,
     /// so the cached kind/chunks match what a fresh analyze would produce.
+    /// `find_chunks` separately mirrors the no-hint classify path find uses.
     pub(crate) fn build_for_cache(text: &str) -> Self {
         let profile = DocProfile::analyze(text, Some("md"), true);
         let sub_chunks = split_for_bm25(text, &profile.chunks);
+        let find_kind = classify_doc(text, None);
+        let find_chunks = parse_chunks(text, find_kind);
         Self {
+            version: CACHED_STRUCTURE_VERSION,
             kind: profile.kind,
             chunks: profile.chunks,
             sub_chunks,
+            find_chunks,
         }
+    }
+
+    /// Validate version and every chunk range against `text`: in-bounds,
+    /// start <= end, non-decreasing order, and char boundaries on both
+    /// ends. A same-length corruption of a persisted sidecar (still valid
+    /// JSON, still matching length/hash checks) must drop the structure
+    /// here instead of panicking later slice operations in query/find.
+    pub(crate) fn is_valid_for_text(&self, text: &str) -> bool {
+        if self.version != CACHED_STRUCTURE_VERSION {
+            return false;
+        }
+        fn ranges_ok(chunks: &[Chunk], text: &str) -> bool {
+            let (mut prev_start, mut prev_end) = (0usize, 0usize);
+            for c in chunks {
+                if c.byte_start > c.byte_end
+                    || c.byte_end > text.len()
+                    || c.byte_start < prev_start
+                    || c.byte_end < prev_end
+                    || !text.is_char_boundary(c.byte_start)
+                    || !text.is_char_boundary(c.byte_end)
+                {
+                    return false;
+                }
+                prev_start = c.byte_start;
+                prev_end = c.byte_end;
+            }
+            true
+        }
+        ranges_ok(&self.chunks, text)
+            && ranges_ok(&self.sub_chunks, text)
+            && ranges_ok(&self.find_chunks, text)
     }
 
     pub(crate) fn approx_bytes(&self) -> usize {
         self.chunks
             .iter()
             .chain(self.sub_chunks.iter())
+            .chain(self.find_chunks.iter())
             .map(|c| c.heading.len() + c.breadcrumb.len() + c.preview.len() + 112)
             .sum()
     }
@@ -1586,10 +1637,13 @@ pub(crate) fn extract_find_with_breadcrumbs_cached(
         .build(pattern)
         .map_err(|e| (2, format!("fetch --find: invalid regex '{pattern}': {e}")))?;
 
+    // Find breadcrumbs come from the classify(None) chunk map, stored
+    // separately at cache-write time. Absent find_chunks (old sidecars)
+    // falls back to building it fresh, exactly as before caching.
     let owned_chunks;
     let chunks: &[Chunk] = match structure {
-        Some(s) => &s.chunks,
-        None => {
+        Some(s) if !s.find_chunks.is_empty() => &s.find_chunks,
+        _ => {
             let kind = classify_doc(text, None);
             owned_chunks = parse_chunks(text, kind);
             &owned_chunks
@@ -3254,6 +3308,39 @@ mod tests {
         assert_eq!(back.kind, structure.kind);
         assert_eq!(back.chunks.len(), structure.chunks.len());
         assert_eq!(back.sub_chunks.len(), structure.sub_chunks.len());
+    }
+
+    #[test]
+    fn cached_find_matches_fresh_classify_none_path() {
+        // Critic case 1: one heading, then code-symbol lines. Fresh find
+        // classifies with no hint and lands on Code, so breadcrumbs come
+        // from code chunks. The cached md-hint analyze lands elsewhere;
+        // the stored find structure must match the fresh path exactly.
+        let doc1 = "# Title\n\nIntro alpha_marker prose.\nfn alpha() {\nfn beta() {\nfn gamma() {\nMore alpha_marker prose.\n";
+        let structure1 = CachedStructure::build_for_cache(doc1);
+        let fresh1 = extract_find_with_breadcrumbs(doc1, "alpha_marker", 0).unwrap();
+        let cached1 =
+            extract_find_with_breadcrumbs_cached(doc1, "alpha_marker", 0, Some(&structure1))
+                .unwrap();
+        assert_eq!(cached1, fresh1);
+        assert!(
+            cached1.contains("fn gamma() {"),
+            "last match must keep the Code breadcrumb from the fresh path: {cached1}"
+        );
+
+        // Critic case 2: 2+ headings with the same code lines. Fresh
+        // classify(None) still selects Code here, not Markdown.
+        let doc2 = "# Title\n\n## Section One\n\nIntro alpha_marker prose.\nfn alpha() {\nfn beta() {\nfn gamma() {\nMore alpha_marker prose.\n\n## Section Two\n\n## Section Three\n\nTail text.\n";
+        let structure2 = CachedStructure::build_for_cache(doc2);
+        let fresh2 = extract_find_with_breadcrumbs(doc2, "alpha_marker", 0).unwrap();
+        let cached2 =
+            extract_find_with_breadcrumbs_cached(doc2, "alpha_marker", 0, Some(&structure2))
+                .unwrap();
+        assert_eq!(cached2, fresh2);
+        assert!(
+            cached2.contains("fn gamma() {"),
+            "last match must keep the Code breadcrumb from the fresh path: {cached2}"
+        );
     }
 
     #[test]

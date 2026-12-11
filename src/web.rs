@@ -714,6 +714,19 @@ enum CacheLookup {
 }
 
 fn insert_mem_cache(rt: &WebRuntime, key: String, mut entry: MemCacheEntry) {
+    // A structure only ever enters the mem cache paired with the display
+    // text it was built from. Validate ranges/version here too so no entry
+    // point (disk load, 304 refresh, fresh write) can smuggle in ranges
+    // that would panic warm query/find/section slicing.
+    if entry.structure.is_some() {
+        let valid = match (&entry.structure, &entry.display_body) {
+            (Some(s), Some(d)) => s.is_valid_for_text(d),
+            _ => false,
+        };
+        if !valid {
+            entry.structure = None;
+        }
+    }
     entry.last_access = rt.mem_access_seq.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut mem) = rt.mem_cache.lock() {
         mem.insert(key, entry);
@@ -799,19 +812,22 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
         None
     };
     let structure: Option<Arc<digest::CachedStructure>> = if meta.struct_bytes > 0 {
-        let valid = match &display_body {
-            Some(d) => meta.struct_hash == body_hash(d.as_bytes()),
-            None => false,
-        };
-        if valid {
-            let struct_path = rt.cache_dir.join(format!("{key}.struct.json"));
-            fs::read_to_string(&struct_path)
-                .ok()
-                .filter(|j| j.len() == meta.struct_bytes)
-                .and_then(|j| serde_json::from_str::<digest::CachedStructure>(&j).ok())
-                .map(Arc::new)
-        } else {
-            None
+        // Length + hash checks tie the sidecar to this display text, but a
+        // same-length digit flip inside the JSON passes both. Validate the
+        // parsed ranges/version against the display text too; any violation
+        // drops the structure (display may still serve) and warm callers
+        // take the fresh analyze paths instead of slicing corrupt ranges.
+        match &display_body {
+            Some(d) if meta.struct_hash == body_hash(d.as_bytes()) => {
+                let struct_path = rt.cache_dir.join(format!("{key}.struct.json"));
+                fs::read_to_string(&struct_path)
+                    .ok()
+                    .filter(|j| j.len() == meta.struct_bytes)
+                    .and_then(|j| serde_json::from_str::<digest::CachedStructure>(&j).ok())
+                    .filter(|s| s.is_valid_for_text(d))
+                    .map(Arc::new)
+            }
+            _ => None,
         }
     } else {
         None
@@ -2928,20 +2944,22 @@ fn serialize_depth_bounded_html(root: &Node<'_>, max_depth: usize) -> String {
 /// extend the body), and inputs under 80 still return the exact count.
 /// Avoids collecting/joining the whole document just for this test.
 fn strip_leading_title_chars(md: &str) -> usize {
-    let body = match md.split_once('\n') {
-        Some((first, rest)) if first.starts_with("# ") => rest,
-        Some(_) => md,
-        None if md.starts_with("# ") => "",
-        None => md,
+    // Only the title-stripped branch mirrors the old `lines()` join, which
+    // dropped the `\r` of CRLF pairs. The non-title branch counted the
+    // whole string trimmed, interior `\r` included; preserve that exactly
+    // (a skipped interior `\r` flips the < 80 test at the boundary).
+    let (body, title_stripped) = match md.split_once('\n') {
+        Some((first, rest)) if first.starts_with("# ") => (rest, true),
+        Some(_) => (md, false),
+        None if md.starts_with("# ") => ("", true),
+        None => (md, false),
     };
     let mut count = 0usize;
     let mut pending_ws = 0usize;
     let mut started = false;
     let mut chars = body.chars().peekable();
     while let Some(ch) = chars.next() {
-        // `lines()` dropped the `\r` of CRLF pairs; mirror that so the
-        // count matches the old collect-and-join version.
-        if ch == '\r' && chars.peek() == Some(&'\n') {
+        if title_stripped && ch == '\r' && chars.peek() == Some(&'\n') {
             continue;
         }
         if ch.is_whitespace() {
@@ -4783,6 +4801,120 @@ mod tests {
             res.stdout
         );
         assert!(res.from_cache);
+    }
+
+    #[test]
+    fn corrupt_struct_sidecar_same_length_is_dropped_without_panic() {
+        let tmp = std::env::temp_dir().join(format!("fastsh_web_corrupt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let rt = WebRuntime {
+            strict_client: Client::new(),
+            loopback_client: Client::new(),
+            provider_client: Client::new(),
+            proxy_clients: Mutex::new(HashMap::new()),
+            cache_dir: tmp.clone(),
+            mem_cache: Mutex::new(HashMap::new()),
+            mem_access_seq: AtomicU64::new(1),
+        };
+        let url = "https://docs.example.test/corrupt";
+        let canonical = "# Title\n\nIntro gizmo prose here.\n\n## Sec\nBody gizmo text follows here.\n";
+        write_cache(
+            &rt,
+            url,
+            url,
+            false,
+            200,
+            512,
+            "md",
+            None,
+            None,
+            false,
+            Arc::new(canonical.to_string()),
+        );
+        let key = cache_key(url, false);
+        let struct_path = tmp.join(format!("{key}.struct.json"));
+        let mut json = fs::read_to_string(&struct_path).unwrap();
+
+        // Same-length, still-valid JSON corruption: flip every digit of a
+        // two-digit byte_end to 9 (99 > the 71-char display text), landing
+        // the range past end-of-text.
+        let needle = "\"byte_end\":";
+        let mut at = None;
+        // Corrupt inside sub_chunks: warm --query slices those ranges first.
+        let mut search = json.find("\"sub_chunks\"").unwrap_or(0);
+        while let Some(rel) = json[search..].find(needle) {
+            let start = search + rel + needle.len();
+            let digits: String = json[start..].chars().take_while(|c| c.is_ascii_digit()).collect();
+            if digits.len() == 2 {
+                at = Some((start, digits.len()));
+                break;
+            }
+            search = start;
+        }
+        let (start, ndigits) = at.expect("a two-digit byte_end in struct sidecar");
+        json.replace_range(start..start + ndigits, &"9".repeat(ndigits));
+        assert!(serde_json::from_str::<Value>(&json).is_ok(), "corruption must stay valid JSON");
+        fs::write(&struct_path, &json).unwrap();
+
+        rt.mem_cache.lock().unwrap().clear();
+        match read_cache_status(&rt, url, false) {
+            CacheLookup::Fresh(rec) => {
+                assert!(rec.display_body.is_some(), "display sidecar stays valid");
+                // Warm query and section must take the fresh path, not panic
+                // slicing with the corrupted byte_end.
+                let opts = FetchOptions {
+                    url: url.to_string(),
+                    raw: false,
+                    fresh: false,
+                    keep_links: false,
+                    max_chars: Some(0),
+                    lines: None,
+                    find: None,
+                    section: None,
+                    query: Some("gizmo".to_string()),
+                    timeout_ms: Some(3_000),
+                    out_file: None,
+                };
+                let out = format_fetched_body_checked_extras(
+                    Cow::Borrowed(rec.body.as_str()),
+                    &opts,
+                    true,
+                    &rec.final_url,
+                    rec.is_link_hub,
+                    true,
+                    rec.display_body.as_ref().map(|s| s.as_str()),
+                    rec.structure.as_deref(),
+                )
+                .expect("query over dropped structure must succeed");
+                assert!(out.contains("gizmo"), "{out}");
+                assert!(
+                    rec.structure.is_none(),
+                    "corrupt structure sidecar must be dropped at load"
+                );
+            }
+            _ => panic!("expected Fresh hit despite corrupt struct sidecar"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn strip_leading_title_chars_crlf_parity() {
+        // Non-title branch: interior \r counts exactly as the old
+        // trim().chars().count() did. "a\r\n" + 77 b's trims to 80 chars.
+        assert_eq!(strip_leading_title_chars(&format!("a\r\n{}", "b".repeat(77))), 80);
+        assert_eq!(strip_leading_title_chars(&format!("a\r\n{}", "b".repeat(76))), 79);
+        // 81+ saturates at 80 (both callers only test < 80).
+        assert_eq!(strip_leading_title_chars(&format!("a\r\n{}", "b".repeat(78))), 80);
+        assert!(strip_leading_title_chars(&format!("a\r\n{}", "b".repeat(77))) >= 80);
+        assert!(strip_leading_title_chars(&format!("a\r\n{}", "b".repeat(76))) < 80);
+
+        // Title branch: first line dropped, CRLF pairs in the body count
+        // as single \n as the old lines().collect().join("\n") did.
+        assert_eq!(strip_leading_title_chars(&format!("# Title\r\n{}", "x".repeat(79))), 79);
+        assert_eq!(strip_leading_title_chars("# T\r\nab\r\ncd"), 5);
+        // Title-only document (no newline): old body was empty.
+        assert_eq!(strip_leading_title_chars(&format!("# {}", "t".repeat(100))), 0);
     }
 
     #[test]
