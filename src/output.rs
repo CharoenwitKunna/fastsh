@@ -2815,11 +2815,19 @@ fn digest_local_output_with_codec(
         } else {
             &streams.stderr
         };
-        if single.is_empty() || single.ends_with('\n') {
-            digest::smart_digest(single, budget, kind_hint, line_offset, hint)
+        // Same text the combined branch below would build via render_combined,
+        // without the copy when the stream already ends with a newline.
+        let single_owned;
+        let single_text: &str = if single.is_empty() || single.ends_with('\n') {
+            single
         } else {
-            let owned = format!("{single}\n");
-            digest::smart_digest(&owned, budget, kind_hint, line_offset, hint)
+            single_owned = format!("{single}\n");
+            &single_owned
+        };
+        if is_build_log_cmd {
+            digest::digest_build_log_strict(single_text, budget, line_offset, hint, log_policy)
+        } else {
+            digest::smart_digest(single_text, budget, kind_hint, line_offset, hint)
         }
     } else {
         let combined = streams.render_combined();
@@ -2950,7 +2958,7 @@ fn digest_for_run_with_codec(
         };
         let combined_len = streams.combined_len();
         let huge_threshold = (1024 * 1024).max(body_budget.saturating_mul(32));
-        if combined_len > huge_threshold {
+        if combined_len > huge_threshold && !codec.is_exact() {
             let mut rendered = head_tail_sample(streams, body_budget);
             if let JumpHint::SpillFile {
                 path,
@@ -3337,6 +3345,58 @@ mod tests {
         assert!(
             rendered.contains("full output saved to:"),
             "missing spill note"
+        );
+    }
+
+    #[test]
+    fn huge_exact_codec_digest_has_no_tail_splice() {
+        let mut stdout = String::new();
+        for i in 0..50_000 {
+            stdout.push_str(&format!("line {i} filler text here\n"));
+        }
+        stdout.push_str("TAIL_SENTINEL_UNIQUE_END\n");
+        assert!(stdout.len() > 1024 * 1024);
+        let out = mk_run(&stdout);
+        let codec = OutputCodec::Slice;
+        let streams = StreamBody::from_run_for_codec(&out, false, &codec);
+        let rendered = digest_for_run_with_codec(&out, &streams, &codec, 4096);
+        assert!(rendered.contains("line 0 "), "missing head line");
+        assert!(
+            !rendered.contains("TAIL_SENTINEL_UNIQUE_END"),
+            "exact codec must stay head-only, tail was spliced in: {}",
+            &rendered[rendered.len().saturating_sub(200)..]
+        );
+        assert!(rendered.len() <= 4096, "rendered {} bytes", rendered.len());
+    }
+
+    #[test]
+    fn single_stream_buildlog_preserve_warnings_keeps_warnings_inline() {
+        let codec = OutputCodec::BuildLog {
+            preserve_warnings: true,
+        };
+        let mut stderr = String::from("error[E0308]: mismatched types\n  --> src/lib.rs:1:1\n");
+        for i in 0..120 {
+            if i == 17 {
+                stderr.push_str("warning: SENTINEL_WARN_17 unused variable\n");
+            } else {
+                stderr.push_str(&format!("warning: unused variable `v{i}` padding text\n"));
+            }
+            stderr.push_str(&format!("  --> src/lib.rs:{}:5\n", i + 2));
+        }
+        assert!(stderr.len() > 3000, "stderr {} bytes", stderr.len());
+        let mut out = mk_run("");
+        out.stderr = stderr;
+        let streams = StreamBody::from_run_for_codec(&out, false, &codec);
+        assert!(!streams.has_both_streams());
+        let rendered =
+            digest_local_output_with_codec(&streams, &codec, false, 3000, 0, &JumpHint::None);
+        assert!(
+            rendered.contains("SENTINEL_WARN_17"),
+            "preserved warning dropped:\n{rendered}"
+        );
+        assert!(
+            !rendered.contains("warning(s) folded"),
+            "warnings folded despite preserve_warnings:\n{rendered}"
         );
     }
 
