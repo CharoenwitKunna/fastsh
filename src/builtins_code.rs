@@ -3363,6 +3363,55 @@ mod tests {
     }
 
     #[test]
+    fn slice_utf16_bom_decoded_nul_stays_raw() {
+        // A UTF-16 BOM body that decodes cleanly but contains U+0000 failed
+        // the pre-streaming probe in decode_utf16_if_text. It passed text_mode
+        // false there, so the decoded NUL rejected the fallback. The body
+        // stayed raw and split on byte 0A. Production slice passes text_mode
+        // true, so the Auto BOM gate must still pass false to match.
+        // Expected output is pinned from the baseline binary bytes.
+        let base = std::env::temp_dir().join(format!("fastsh_slice_bom16_nul_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
+
+        // LE: FF FE 61 00 00 00 62 00 0A 00 (a, U+0000, b, LF in UTF-16LE).
+        // Raw: line 1 is FF FE 61 00 00 00 62 00, line 2 is 00.
+        fs::write(
+            base.join("le.txt"),
+            [0xFF, 0xFE, 0x61, 0x00, 0x00, 0x00, 0x62, 0x00, 0x0A, 0x00],
+        )
+        .unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["le.txt:1-2".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(
+            sout,
+            "==> le.txt:1-2 (of 2) <==\n1: \u{FFFD}\u{FFFD}a\u{0}\u{0}\u{0}b\u{0}\n2: \u{0}\n"
+        );
+
+        // BE: FE FF 00 61 00 00 00 62 00 0A. Raw: one line before byte 0A.
+        fs::write(
+            base.join("be.txt"),
+            [0xFE, 0xFF, 0x00, 0x61, 0x00, 0x00, 0x00, 0x62, 0x00, 0x0A],
+        )
+        .unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["be.txt:1-2".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(
+            sout,
+            "==> be.txt:1-1 (of 1) <==\n1: \u{FFFD}\u{FFFD}\u{0}a\u{0}\u{0}\u{0}b\u{0}\n"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn outline_strips_utf8_bom_on_line_one_and_jq_respects_abort() {
         let base = std::env::temp_dir().join(format!("fastsh_code_bom_abort_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);

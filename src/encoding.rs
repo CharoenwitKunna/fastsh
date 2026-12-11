@@ -997,13 +997,15 @@ fn plan_line_decoding(
         EncodingMode::Auto => {
             // Gate a UTF-16 BOM on the same probe the pre-streaming decode path
             // used in decode_utf16_if_text, run over the body after the BOM.
-            // An empty body, a plain UTF-8 body with no NUL byte, and a
-            // malformed body fail the probe and stay raw. A lone BOM then
-            // counts as one raw line instead of vanishing at EOF. Real UTF-16
-            // text passes the probe and still decodes.
+            // That path always passed text_mode false, so a clean decode that
+            // contains U+0000 also fails here and stays raw. An empty body,
+            // a plain UTF-8 body with no NUL byte, and a malformed body fail
+            // the probe and stay raw. A lone BOM then counts as one raw line
+            // instead of vanishing at EOF. Real UTF-16 text without a decoded
+            // NUL passes the probe and still decodes.
             let body_complete = complete || probe.len() < FALLBACK_PROBE_BYTES;
             if probe.starts_with(&[0xFF, 0xFE])
-                && probe_needs_fallback(&probe[2..], body_complete, UTF_16LE, text_mode)
+                && probe_needs_fallback(&probe[2..], body_complete, UTF_16LE, false)
             {
                 return LinePlan {
                     active_enc: Some(UTF_16LE),
@@ -1012,7 +1014,7 @@ fn plan_line_decoding(
                 };
             }
             if probe.starts_with(&[0xFE, 0xFF])
-                && probe_needs_fallback(&probe[2..], body_complete, UTF_16BE, text_mode)
+                && probe_needs_fallback(&probe[2..], body_complete, UTF_16BE, false)
             {
                 return LinePlan {
                     active_enc: Some(UTF_16BE),

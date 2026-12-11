@@ -6407,6 +6407,55 @@ mod tests {
     }
 
     #[test]
+    fn line_tools_utf16_bom_decoded_nul_stays_raw() {
+        // Same decoded NUL divergence on the cut reader path. A UTF-16LE or
+        // BE BOM body with a clean decode that contains U+0000 failed the
+        // pre-streaming probe with text_mode false. It stayed raw. Expected
+        // output is pinned from the baseline binary bytes.
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_linetrunc_bom16_nul_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
+
+        // LE: FF FE 61 00 00 00 62 00 0A 00. Raw lines split on byte 0A.
+        let (c, out, _) = run_line_tool(
+            "cut",
+            &["-c1-10"],
+            &[0xFF, 0xFE, 0x61, 0x00, 0x00, 0x00, 0x62, 0x00, 0x0A, 0x00],
+            &base,
+            &ctx,
+        );
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"\xEF\xBF\xBD\xEF\xBF\xBDa\x00\x00\x00b\x00\n\x00\n".as_slice())
+        );
+
+        // BE: FE FF 00 61 00 00 00 62 00 0A. Raw: one line before byte 0A.
+        let (c, out, _) = run_line_tool(
+            "cut",
+            &["-c1-10"],
+            &[0xFE, 0xFF, 0x00, 0x61, 0x00, 0x00, 0x00, 0x62, 0x00, 0x0A],
+            &base,
+            &ctx,
+        );
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"\xEF\xBF\xBD\xEF\xBF\xBD\x00a\x00\x00\x00b\x00\n".as_slice())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn awk_field_limit_parity() {
         let base = std::env::temp_dir().join(format!("fastsh_linetrunc_awk_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
